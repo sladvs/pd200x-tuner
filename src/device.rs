@@ -48,6 +48,8 @@ pub struct Snapshot {
     pub rgb_bright: u8,
     pub rgb_color: u16,
     pub eq: [Band; 7],
+    /// USB bcdDevice (0x0100 = 1.00); None if the OS did not report it.
+    pub fw: Option<u16>,
 }
 
 fn read(mic: &PD200X) -> pd200x::Result<Snapshot> {
@@ -77,7 +79,32 @@ fn read(mic: &PD200X) -> pd200x::Result<Snapshot> {
         rgb_bright: mic.query(RGB_BRIGHT)?.min(100) as u8,
         rgb_color: mic.query(RGB_COLOR)?.min(8),
         eq,
+        fw: firmware_release(),
     })
+}
+
+/// Read-only: the firmware version is the USB descriptor's bcdDevice, nothing is sent to the mic.
+fn firmware_release() -> Option<u16> {
+    let api = hidapi::HidApi::new().ok()?;
+    let r = api.device_list().find(|d| d.vendor_id() == 0x352F && d.product_id() == 0x0104)?.release_number();
+    Some(r)
+}
+
+/// bcdDevice → "1.00" (BCD digits, so 0x0123 → "1.23").
+pub fn fw_text(bcd: u16) -> String {
+    format!("{:x}.{:02x}", bcd >> 8, bcd & 0xFF)
+}
+
+/// Compares dotted numeric versions: ignores a leading "v" and trailing ".0"s; a "-suffix" ranks below the plain release.
+pub fn is_newer(latest: &str, current: &str) -> bool {
+    let n = |s: &str| {
+        let mut v: Vec<u32> = s.trim().trim_start_matches(['v', 'V']).split('-').next().unwrap_or("").split('.').map(|p| p.chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap_or(0)).collect();
+        while v.last() == Some(&0) {
+            v.pop();
+        }
+        (v, !s.contains('-'))
+    };
+    n(latest) > n(current)
 }
 
 pub enum Event {
@@ -178,6 +205,21 @@ pub fn dynamics(mic: &PD200X, limiter: bool, on: bool, db_val: f32) -> pd200x::R
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn firmware_and_app_versions() {
+        assert_eq!(super::fw_text(0x0100), "1.00");
+        assert_eq!(super::fw_text(0x0123), "1.23");
+        assert!(super::is_newer("v0.2.0", "0.1.9"));
+        assert!(super::is_newer("0.10.0", "0.9.0"));
+        assert!(!super::is_newer("v0.1.0", "0.1.0"));
+        assert!(!super::is_newer("1.0.0", "1.0"));
+        assert!(super::is_newer("0.2.1-beta", "0.2.0"));
+        assert!(super::is_newer("V1.0.0", "0.9.0"));
+        assert!(super::is_newer("0.2.0", "0.2.0-beta"));
+        assert!(!super::is_newer("0.2.0-beta", "0.2.0"));
+        assert!(super::is_newer("0.2.1rc1", "0.2.0"));
+    }
+
     #[test]
     fn db_round_trips_with_values_seen_on_the_device() {
         assert_eq!(super::db(1873), -12.7);

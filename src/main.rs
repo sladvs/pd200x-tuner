@@ -2,9 +2,12 @@
 
 mod audio;
 mod device;
+mod drivers;
 mod eq;
+mod updates;
 
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
@@ -222,6 +225,7 @@ enum Tab {
     Tuning,
     Lights,
     Wizard,
+    Updates,
 }
 
 enum Phase {
@@ -261,6 +265,10 @@ struct App {
     hw_mute: u8,
     /// Scene being renamed: index and the text typed so far.
     renaming: Option<(usize, String)>,
+    check: updates::Check,
+    drv: drivers::Job<drivers::Report>,
+    reinstall: drivers::Job<()>,
+    confirm_reinstall: bool,
 }
 
 impl App {
@@ -322,6 +330,10 @@ impl App {
             outputs: audio::output_names(),
             spectrum: audio::Spectrum::start().ok(),
             hw_mute: 2,
+            check: updates::Check::Idle,
+            drv: drivers::Job::Idle,
+            reinstall: drivers::Job::Idle,
+            confirm_reinstall: false,
             renaming: None,
         }
         .with_monitor()
@@ -401,6 +413,19 @@ impl App {
     }
 
     fn tick(&mut self) {
+        self.drv.poll();
+        let was = self.reinstall.running();
+        self.reinstall.poll();
+        if was && !self.reinstall.running() {
+            self.drv = drivers::Job::Idle; // re-check right after a reinstall
+        }
+        if let updates::Check::Running(rx) = &self.check {
+            match rx.try_recv() {
+                Ok(r) => self.check = updates::Check::Done(r),
+                Err(mpsc::TryRecvError::Disconnected) => self.check = updates::Check::Done(Err("проверка прервалась".into())),
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         while let Ok(ev) = self.dev.events.try_recv() {
             match ev {
                 Event::Connected(s) => {
@@ -564,7 +589,7 @@ impl eframe::App for App {
         egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin { left: 28, right: 28, top: 14, bottom: 0 })).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 26.0;
-                for (t, name) in [(Tab::Tuning, "Звук"), (Tab::Basics, "Микрофон"), (Tab::Lights, "Подсветка"), (Tab::Wizard, "Мастер уровня")] {
+                for (t, name) in [(Tab::Tuning, "Звук"), (Tab::Basics, "Микрофон"), (Tab::Lights, "Подсветка"), (Tab::Wizard, "Мастер уровня"), (Tab::Updates, "Обновления и драйверы")] {
                     let sel = self.tab == t;
                     let r = ui.add(egui::Label::new(RichText::new(name).size(15.5).color(if sel { TEXT } else { DIM })).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
                     if sel {
@@ -590,7 +615,7 @@ impl eframe::App for App {
                 ui.add_space(8.0);
             }
 
-            if self.s.is_none() {
+            if self.s.is_none() && self.tab != Tab::Updates {
                 ui.add_space(120.0);
                 ui.vertical_centered(|ui| {
                     ui.label(RichText::new("Микрофон не найден").size(20.0).color(TEXT));
@@ -609,6 +634,7 @@ impl eframe::App for App {
                     Tab::Tuning => self.tuning(ui),
                     Tab::Lights => self.lights(ui),
                     Tab::Wizard => self.wizard_ui(ui),
+                    Tab::Updates => self.updates_ui(ui),
                 }
             });
         });
@@ -1142,6 +1168,138 @@ impl App {
         });
     }
 
+    fn updates_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let fw = match &self.s {
+            None => "микрофон не подключён".to_string(),
+            Some(s) => s.fw.map_or("не удалось прочитать".to_string(), device::fw_text),
+        };
+        card(ui, "Прошивка микрофона", "Версия берётся из USB-дескриптора (только чтение). Публичного списка версий у Maono нет, поэтому сравнить с «последней» нельзя.", |ui| {
+            ui.label(RichText::new(format!("Текущая версия: {fw}")).size(17.0).color(Color32::WHITE));
+            ui.add_space(6.0);
+            ui.label("Прошивка обновляется только через Maono Link (отдельного файла прошивки нет). Программа не прошивает микрофон — это риск «окирпичить» его.");
+            ui.label("1. Установите Maono Link и подключите PD200X по USB-C.\n2. Меню в правом верхнем углу → «Firmware Upgrade».\n3. Если есть новая версия — нажмите «Firmware Upgrade» и не отключайте USB.\n4. После обновления переподключите микрофон.");
+            if ui.button("Открыть страницу загрузок Maono").clicked() {
+                ctx.open_url(egui::OpenUrl::new_tab("https://maono.com/pages/maono-link-software-download"));
+            }
+        });
+        ui.add_space(12.0);
+        self.drivers_card(ui);
+        ui.add_space(12.0);
+        card(ui, "PD200X Tuner", "Проверка идёт только по кнопке, через GitHub.", |ui| {
+            ui.label(format!("Установлена версия: {}", env!("CARGO_PKG_VERSION")));
+            let busy = matches!(self.check, updates::Check::Running(_));
+            if ui.add_enabled(!busy, egui::Button::new(if busy { "Проверяю…" } else { "Проверить обновление PD200X Tuner" })).clicked() {
+                self.check = updates::start(ctx.clone());
+            }
+            if let updates::Check::Done(r) = &self.check {
+                match r {
+                    Ok(tag) if device::is_newer(tag, env!("CARGO_PKG_VERSION")) => {
+                        ui.colored_label(GREEN, format!("Доступна новая версия: {tag}"));
+                        if ui.button("Открыть страницу загрузки").clicked() {
+                            ctx.open_url(egui::OpenUrl::new_tab(updates::RELEASES_URL));
+                        }
+                    }
+                    Ok(_) => {
+                        ui.label("У вас последняя версия.");
+                    }
+                    Err(e) => {
+                        ui.colored_label(RED, format!("Не удалось проверить: {e}"));
+                    }
+                }
+            }
+        });
+    }
+
+    fn drivers_card(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        if matches!(self.drv, drivers::Job::Idle) {
+            self.drv = drivers::check(ctx.clone());
+        }
+        let mut recheck = false;
+        let mut start_reinstall = None;
+        card(ui, "Драйверы", "PD200X работает на стандартных драйверах Windows: звук через USB Audio, настройки через HID. Отдельный драйвер Maono не нужен. Если микрофон пропал или нет звука, помогает переустановка: Windows удалит устройство и сразу найдёт его заново.", |ui| {
+            let line = |ui: &mut egui::Ui, ok: bool, text: &str| {
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                    ui.painter().circle_filled(r.center(), 4.5, if ok { GREEN } else { RED });
+                    ui.label(text);
+                });
+            };
+            match &self.drv {
+                drivers::Job::Running(_) | drivers::Job::Idle => {
+                    ui.label(RichText::new("Проверяю…").color(DIM));
+                }
+                drivers::Job::Done(Err(e)) => {
+                    ui.colored_label(RED, format!("Не удалось проверить: {e}"));
+                }
+                drivers::Job::Done(Ok(r)) => {
+                    if r.devices.is_empty() {
+                        line(ui, false, "Windows не видит PD200X. Проверьте кабель и другой USB-порт.");
+                    } else {
+                        line(ui, r.has("MEDIA"), if r.has("MEDIA") { "Звук: работает" } else { "Звук: ошибка драйвера" });
+                        line(ui, r.has("HIDClass"), if r.has("HIDClass") { "Управление настройками: работает" } else { "Управление настройками: ошибка драйвера" });
+                        if let Some(d) = r.devices.iter().find(|d| d.class.eq_ignore_ascii_case("MEDIA")) {
+                            ui.label(RichText::new(format!("Драйвер звука: {} {}", d.provider, d.version)).color(DIM));
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        line(ui, r.default_input, if r.default_input { "PD200X — микрофон по умолчанию в Windows" } else { "PD200X не выбран микрофоном по умолчанию" });
+                        if !r.default_input && ui.small_button("Открыть настройки звука").clicked() {
+                            drivers::open_sound_settings();
+                        }
+                    });
+                    if r.maono_ai {
+                        ui.label(RichText::new("Установлен «Maono AI Microphone» от Maono Link. Он работает только вместе с Maono Link, этой программе не нужен.").color(DIM));
+                    }
+                }
+            }
+            ui.add_space(6.0);
+            let busy = self.reinstall.running();
+            if self.confirm_reinstall {
+                ui.label("Микрофон пропадёт на несколько секунд, Windows спросит права администратора.");
+                ui.horizontal(|ui| {
+                    if primary_button(ui, "Переустановить").clicked() {
+                        self.confirm_reinstall = false;
+                        start_reinstall = Some(());
+                    }
+                    if ui.button("Отмена").clicked() {
+                        self.confirm_reinstall = false;
+                    }
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!self.drv.running() && !busy, egui::Button::new("Проверить снова")).clicked() {
+                        recheck = true;
+                    }
+                    let can = matches!(&self.drv, drivers::Job::Done(Ok(r)) if r.root_id().is_some());
+                    if ui.add_enabled(can && !busy, egui::Button::new(if busy { "Переустанавливаю…" } else { "Переустановить драйвер" })).on_disabled_hover_text("Сначала Windows должна увидеть микрофон").clicked() {
+                        self.confirm_reinstall = true;
+                    }
+                });
+            }
+            match &self.reinstall {
+                drivers::Job::Done(Ok(())) => {
+                    ui.colored_label(GREEN, "Готово: драйвер переустановлен.");
+                }
+                drivers::Job::Done(Err(e)) => {
+                    ui.colored_label(RED, format!("Не получилось: {e}"));
+                }
+                _ => {}
+            }
+        });
+        if recheck {
+            self.drv = drivers::check(ctx.clone());
+        }
+        if start_reinstall.is_some() {
+            if let drivers::Job::Done(Ok(r)) = &self.drv {
+                if let Some(id) = r.root_id() {
+                    self.reinstall = drivers::reinstall(ctx, id.to_string());
+                }
+            }
+        }
+    }
+
     fn wizard_ui(&mut self, ui: &mut egui::Ui) {
         let Some(s) = self.s.as_mut() else { return };
         let dev = &self.dev;
@@ -1254,6 +1412,7 @@ mod tests {
             rgb_bright: 50,
             rgb_color: 7,
             eq: eq::builtins()[4].bands,
+            fw: None,
         }
     }
 
