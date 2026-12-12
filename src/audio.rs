@@ -265,3 +265,101 @@ where
     )
     .map_err(|e| e.to_string())
 }
+
+/// Bars in the live spectrum, log-spaced from SPEC_LO to SPEC_HI Hz.
+pub const SPEC_BINS: usize = 48;
+pub const SPEC_LO: f32 = 50.0;
+pub const SPEC_HI: f32 = 16000.0;
+const SPEC_WINDOW: usize = 2048;
+
+pub fn spec_freq(i: usize) -> f32 {
+    SPEC_LO * (SPEC_HI / SPEC_LO).powf(i as f32 / (SPEC_BINS - 1) as f32)
+}
+
+/// Level in dBFS at each frequency (Goertzel over a Hann window), for drawing only.
+pub fn spectrum_db(x: &[f32], rate: f32, freqs: impl Iterator<Item = f32>) -> Vec<f32> {
+    let n = x.len() as f32;
+    freqs
+        .map(|f| {
+            let w = 2.0 * std::f32::consts::PI * f / rate;
+            let k = 2.0 * w.cos();
+            let (mut s1, mut s2) = (0.0f32, 0.0f32);
+            for (i, &v) in x.iter().enumerate() {
+                let hann = 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / n).cos();
+                let s0 = v * hann + k * s1 - s2;
+                s2 = s1;
+                s1 = s0;
+            }
+            let power = (s1 * s1 + s2 * s2 - k * s1 * s2).max(0.0);
+            // A full-scale sine gives power (n/4)^2 under a Hann window.
+            20.0 * (power.sqrt() / (n / 4.0)).max(1e-6).log10()
+        })
+        .collect()
+}
+
+/// Live spectrum of the PD200X input; `bins` holds dBFS per bar, falling back slowly.
+pub struct Spectrum {
+    _input: Stream,
+    pub bins: Arc<Mutex<Vec<f32>>>,
+}
+
+impl Spectrum {
+    pub fn start() -> Result<Spectrum, String> {
+        let dev = mic_device()?;
+        let cfg = dev.default_input_config().map_err(|e| e.to_string())?;
+        let rate = cfg.sample_rate() as f32;
+        let bins = Arc::new(Mutex::new(vec![-120.0; SPEC_BINS]));
+        let (fmt, cfg): (SampleFormat, StreamConfig) = (cfg.sample_format(), cfg.into());
+        let b = bins.clone();
+        let input = match fmt {
+            SampleFormat::F32 => spec_in::<f32>(&dev, &cfg, b, rate),
+            SampleFormat::I16 => spec_in::<i16>(&dev, &cfg, b, rate),
+            SampleFormat::I32 => spec_in::<i32>(&dev, &cfg, b, rate),
+            other => return Err(format!("формат {other} не поддерживается")),
+        }?;
+        input.play().map_err(|e| e.to_string())?;
+        Ok(Spectrum { _input: input, bins })
+    }
+}
+
+fn spec_in<T>(dev: &cpal::Device, cfg: &StreamConfig, bins: Arc<Mutex<Vec<f32>>>, rate: f32) -> Result<Stream, String>
+where
+    T: SizedSample,
+    f32: FromSample<T>,
+{
+    let ch = cfg.channels as usize;
+    let mut buf: Vec<f32> = Vec::with_capacity(SPEC_WINDOW * 2);
+    dev.build_input_stream(
+        cfg.clone(),
+        move |data: &[T], _: &_| {
+            buf.extend(data.chunks(ch).map(|f| f32::from_sample(f[0])));
+            while buf.len() >= SPEC_WINDOW {
+                let now = spectrum_db(&buf[..SPEC_WINDOW], rate, (0..SPEC_BINS).map(spec_freq));
+                let mut b = bins.lock().unwrap();
+                for (old, new) in b.iter_mut().zip(now) {
+                    // Rise at once, fall by 4 dB per frame: easy on the eyes.
+                    *old = new.max(*old - 4.0);
+                }
+                buf.drain(..SPEC_WINDOW / 2);
+            }
+        },
+        |e| eprintln!("spectrum input: {e}"),
+        None,
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spectrum_peaks_at_the_tone() {
+        let rate = 48000.0;
+        let tone: Vec<f32> = (0..SPEC_WINDOW).map(|i| (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / rate).sin() * 0.5).collect();
+        let freqs = [250.0, 1000.0, 4000.0];
+        let db = spectrum_db(&tone, rate, freqs.into_iter());
+        assert!((db[1] + 6.0).abs() < 1.0, "0.5 amplitude should read about -6 dBFS, got {}", db[1]);
+        assert!(db[0] < db[1] - 30.0 && db[2] < db[1] - 30.0, "{db:?}");
+    }
+}

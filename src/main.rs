@@ -13,11 +13,25 @@ use serde::{Deserialize, Serialize};
 use device::{Event, Snapshot};
 use eq::{BANDS, Band, Preset};
 
-const ACCENT: Color32 = Color32::from_rgb(155, 140, 255);
-const ACCENT_SOFT: Color32 = Color32::from_rgb(201, 192, 255);
-const BG: Color32 = Color32::from_rgb(17, 16, 24);
-const CARD: Color32 = Color32::from_rgb(30, 28, 42);
-const RING_BG: Color32 = Color32::from_rgb(43, 37, 64);
+// ---------- design tokens: every colour, radius and gap comes from here ----------
+const ACCENT: Color32 = Color32::from_rgb(255, 111, 174);
+const ACCENT_SOFT: Color32 = Color32::from_rgb(255, 178, 212);
+/// Text on an ACCENT fill.
+const ON_ACCENT: Color32 = Color32::from_rgb(61, 10, 36);
+const BG: Color32 = Color32::from_rgb(20, 15, 21);
+/// Cards and tiles.
+const CARD: Color32 = Color32::from_rgb(34, 25, 35);
+/// Raised or selected things on a card: chips, value boxes, tracks.
+const RAISED: Color32 = Color32::from_rgb(53, 37, 54);
+const RAISED_HOVER: Color32 = Color32::from_rgb(72, 50, 74);
+/// Sunken wells: spectrum, EQ plots and preset thumbnails.
+const WELL: Color32 = Color32::from_rgb(25, 18, 26);
+const LINE: Color32 = Color32::from_rgb(68, 48, 70);
+const TEXT: Color32 = Color32::from_rgb(248, 237, 243);
+const R_MD: u8 = 14;
+const R_LG: u8 = 20;
+const R_PILL: u8 = 255;
+const GAP: f32 = 12.0;
 /// Preset tiles are grouped: (first index, title). Indexes follow eq::builtins().
 const PRESET_GROUPS: [(usize, &str); 6] = [
     (0, "Пресеты Maono"),
@@ -27,10 +41,10 @@ const PRESET_GROUPS: [(usize, &str); 6] = [
     (22, "Исправить проблему"),
     (28, "Особые условия"),
 ];
-const RED: Color32 = Color32::from_rgb(222, 62, 62);
-const GREEN: Color32 = Color32::from_rgb(70, 200, 110);
+const RED: Color32 = Color32::from_rgb(240, 92, 112);
+const GREEN: Color32 = Color32::from_rgb(126, 224, 195);
 const YELLOW: Color32 = Color32::from_rgb(235, 200, 60);
-const DIM: Color32 = Color32::from_gray(140);
+const DIM: Color32 = Color32::from_rgb(168, 145, 159);
 const TILE_COLORS: [Color32; 8] = [
     Color32::from_rgb(110, 200, 150),
     Color32::from_rgb(200, 90, 220),
@@ -52,6 +66,12 @@ const RGB_NAMES: [(&str, Color32); 8] = [
     ("Фиолетовый", Color32::from_rgb(140, 50, 200)),
 ];
 
+/// Light colour index as the app stores it (0–8) to the library's enum.
+fn rgb_hw(i: u16) -> pd200x::RgbColor {
+    use pd200x::RgbColor::*;
+    [White, Red, Orange, Yellow, Green, Cyan, Blue, Purple, Rainbow][(i as usize).min(8)]
+}
+
 /// Where normal speech peaks should land, in dBFS.
 const TARGET_PEAK: f32 = -9.0;
 /// The preamp spans about 42 dB over its 100 steps.
@@ -71,6 +91,93 @@ struct Config {
     monitor_out: Option<String>,
     #[serde(default)]
     monitor_vol: Option<f32>,
+    #[serde(default)]
+    scenes: Vec<Scene>,
+    #[serde(default)]
+    active_scene: Option<usize>,
+}
+
+/// Everything one click on a scene card sets: sound, gain, dynamics, lights, hearing yourself.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Scene {
+    name: String,
+    eq: [Band; 7],
+    gain: u8,
+    nc: bool,
+    nc_strength: u8,
+    comp_on: bool,
+    comp_db: f32,
+    lim_on: bool,
+    lim_db: f32,
+    rgb_on: bool,
+    rgb_color: u16,
+    rgb_bright: u8,
+    soft_monitor: bool,
+}
+
+impl Scene {
+    fn capture(name: &str, s: &Snapshot, soft_monitor: bool) -> Scene {
+        Scene {
+            name: name.into(),
+            eq: s.eq,
+            gain: s.gain,
+            nc: s.nc,
+            nc_strength: s.nc_strength,
+            comp_on: s.comp_on,
+            comp_db: s.comp_db,
+            lim_on: s.lim_on,
+            lim_db: s.lim_db,
+            rgb_on: s.rgb_on,
+            rgb_color: s.rgb_color,
+            rgb_bright: s.rgb_bright,
+            soft_monitor,
+        }
+    }
+
+    /// The mic is set exactly as this scene says (EQ compared by sound, not by unused fields).
+    fn matches(&self, s: &Snapshot, soft_monitor: bool) -> bool {
+        let now = Scene { eq: self.eq, ..Scene::capture(&self.name, s, soft_monitor) };
+        eq::same(&self.eq, &s.eq) && now == *self
+    }
+
+    fn put_into(&self, s: &mut Snapshot) {
+        s.eq = self.eq;
+        s.gain = self.gain;
+        s.nc = self.nc;
+        s.nc_strength = self.nc_strength;
+        s.comp_on = self.comp_on;
+        s.comp_db = self.comp_db;
+        s.lim_on = self.lim_on;
+        s.lim_db = self.lim_db;
+        s.rgb_on = self.rgb_on;
+        s.rgb_color = self.rgb_color;
+        s.rgb_bright = self.rgb_bright;
+    }
+}
+
+/// First-run scenes; gain and lights stay as the mic has them, since they depend on the desk.
+fn default_scenes(s: &Snapshot, presets: &[Preset], soft_monitor: bool) -> Vec<Scene> {
+    let list: [(&str, &str, u8, Option<f32>, f32); 4] = [
+        ("Стрим", "Стрим", 10, Some(-16.0), -3.0),
+        ("Discord", "Discord / игры", 20, Some(-18.0), -3.0),
+        ("Запись", "Подкаст", 5, Some(-14.0), -2.0),
+        ("Ночь", "ASMR", 15, None, -6.0),
+    ];
+    list.iter()
+        .map(|&(name, preset, nc, comp, lim)| {
+            let mut sc = Scene::capture(name, s, soft_monitor);
+            if let Some(p) = presets.iter().find(|p| p.name == preset) {
+                sc.eq = p.bands;
+            }
+            sc.nc = true;
+            sc.nc_strength = nc;
+            sc.comp_on = comp.is_some();
+            sc.comp_db = comp.unwrap_or(sc.comp_db);
+            sc.lim_on = true;
+            sc.lim_db = lim;
+            sc
+        })
+        .collect()
 }
 
 fn config_path() -> Option<PathBuf> {
@@ -145,6 +252,9 @@ struct App {
     /// Monitor volume as f32 bits, read by the audio thread.
     mon_vol: std::sync::Arc<std::sync::atomic::AtomicU32>,
     outputs: Vec<String>,
+    spectrum: Option<audio::Spectrum>,
+    /// Scene being renamed: index and the text typed so far.
+    renaming: Option<(usize, String)>,
 }
 
 impl App {
@@ -155,18 +265,32 @@ impl App {
             let v = &mut s.visuals;
             v.panel_fill = BG;
             v.window_fill = CARD;
-            v.extreme_bg_color = Color32::from_rgb(14, 14, 17);
+            v.window_stroke = Stroke::new(1.0, LINE);
+            v.window_corner_radius = R_MD.into();
+            v.menu_corner_radius = R_MD.into();
+            v.extreme_bg_color = WELL;
+            v.override_text_color = Some(TEXT);
             v.selection.bg_fill = ACCENT;
-            v.selection.stroke = Stroke::new(1.0, Color32::BLACK);
+            v.selection.stroke = Stroke::new(1.0, ACCENT_SOFT);
             v.slider_trailing_fill = true;
-            v.widgets.inactive.bg_fill = Color32::from_rgb(46, 42, 64);
-            v.widgets.inactive.weak_bg_fill = Color32::from_rgb(46, 42, 64);
-            v.widgets.hovered.weak_bg_fill = Color32::from_rgb(62, 56, 88);
-            v.widgets.inactive.corner_radius = 8.into();
-            v.widgets.hovered.corner_radius = 8.into();
-            v.widgets.active.corner_radius = 8.into();
+            v.handle_shape = egui::style::HandleShape::Circle;
+            let w = &mut v.widgets;
+            w.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
+            for (st, fill) in [(&mut w.inactive, RAISED), (&mut w.hovered, RAISED_HOVER), (&mut w.active, RAISED_HOVER), (&mut w.open, RAISED)] {
+                st.bg_fill = fill;
+                st.weak_bg_fill = fill;
+                st.bg_stroke = Stroke::NONE;
+                st.corner_radius = R_PILL.into(); // egui clamps to half the height, so every control is a pill
+                st.expansion = 0.0;
+            }
+            w.hovered.bg_stroke = Stroke::new(1.0, ACCENT.gamma_multiply(0.5));
+            w.active.bg_stroke = Stroke::new(1.0, ACCENT);
+            w.hovered.fg_stroke.color = TEXT;
             s.spacing.item_spacing = Vec2::new(10.0, 8.0);
-            s.spacing.button_padding = Vec2::new(12.0, 6.0);
+            s.spacing.button_padding = Vec2::new(14.0, 7.0);
+            s.spacing.interact_size.y = 30.0;
+            s.spacing.slider_rail_height = 6.0;
+            s.spacing.scroll = egui::style::ScrollStyle::floating();
             s.text_styles.insert(egui::TextStyle::Body, FontId::proportional(14.5));
             s.text_styles.insert(egui::TextStyle::Button, FontId::proportional(14.5));
         });
@@ -174,7 +298,7 @@ impl App {
             dev: device::spawn(ctx.clone()),
             s: None,
             status: "Ищу микрофон…".into(),
-            tab: Tab::Basics,
+            tab: Tab::Tuning,
             cfg: Config::load(),
             builtins: eq::builtins(),
             new_name: String::new(),
@@ -188,6 +312,8 @@ impl App {
             monitor: None,
             mon_vol: Default::default(),
             outputs: audio::output_names(),
+            spectrum: audio::Spectrum::start().ok(),
+            renaming: None,
         }
         .with_monitor()
     }
@@ -219,14 +345,14 @@ impl App {
         let mut save = false;
         card(ui, "Слышать себя через наушники компьютера", "Для наушников, подключённых к компьютеру (USB, Bluetooth, материнская плата). Программа выводит звук PD200X в выбранное устройство уже после всех настроек микрофона: EQ, шумодава, компрессора. Задержка около 20–60 мс. Работает, пока программа открыта (её можно свернуть). Если наушники воткнуты в сам микрофон, используйте переключатель выше, он без задержки.", |ui| {
             ui.horizontal(|ui| {
-                ui.add_sized([150.0, 20.0], egui::Label::new("Слышать себя"));
+                row_label(ui, "Слышать себя");
                 if toggle(ui, &mut self.cfg.soft_monitor).changed() {
                     restart = true;
                     save = true;
                 }
             });
             ui.horizontal(|ui| {
-                ui.add_sized([150.0, 20.0], egui::Label::new("Наушники"));
+                row_label(ui, "Наушники");
                 let current = self.cfg.monitor_out.clone().unwrap_or_else(|| "По умолчанию в Windows".into());
                 egui::ComboBox::from_id_salt("mon_out").width(320.0).selected_text(current).show_ui(ui, |ui| {
                     if ui.selectable_label(self.cfg.monitor_out.is_none(), "По умолчанию в Windows").clicked() {
@@ -269,6 +395,13 @@ impl App {
         while let Ok(ev) = self.dev.events.try_recv() {
             match ev {
                 Event::Connected(s) => {
+                    if self.cfg.scenes.is_empty() {
+                        self.cfg.scenes = default_scenes(&s, &self.builtins, self.cfg.soft_monitor);
+                        let _ = self.cfg.save();
+                    }
+                    if self.spectrum.is_none() {
+                        self.spectrum = audio::Spectrum::start().ok();
+                    }
                     self.s = Some(*s);
                     self.status = "PD200X подключён".into();
                 }
@@ -313,18 +446,32 @@ impl App {
 // ---------- small widgets ----------
 
 fn card(ui: &mut egui::Ui, title: &str, help: &str, add: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::new().fill(CARD).corner_radius(12).inner_margin(16).show(ui, |ui| {
+    egui::Frame::new().fill(CARD).corner_radius(R_LG).inner_margin(egui::Margin::symmetric(20, 16)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
-            ui.label(RichText::new(title).strong().size(16.0).color(Color32::WHITE));
+            ui.label(RichText::new(title).strong().size(16.0).color(TEXT));
             if !help.is_empty() {
-                ui.label(RichText::new("(?)").color(DIM)).on_hover_text(help);
+                help_badge(ui, help);
             }
         });
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         add(ui);
     });
-    ui.add_space(12.0);
+    ui.add_space(GAP);
+}
+
+/// A small round "?" that shows the help text on hover.
+fn help_badge(ui: &mut egui::Ui, help: &str) {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+    let fill = if resp.hovered() { ACCENT.gamma_multiply(0.35) } else { RAISED };
+    ui.painter().circle_filled(rect.center(), 9.0, fill);
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, "?", FontId::proportional(12.0), if resp.hovered() { ACCENT_SOFT } else { DIM });
+    resp.on_hover_text(help);
+}
+
+/// The one main action on a screen: accent pill.
+fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.add(egui::Button::new(RichText::new(text).color(ON_ACCENT).strong()).fill(ACCENT).corner_radius(R_PILL).min_size(Vec2::new(140.0, 36.0)))
 }
 
 fn toggle(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
@@ -335,16 +482,24 @@ fn toggle(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
     }
     let t = ui.ctx().animate_bool(resp.id, *on);
     let p = ui.painter();
-    p.rect_filled(rect, 11.0, if *on { ACCENT } else { Color32::from_gray(70) });
+    p.rect_filled(rect, 11.0, if *on { ACCENT } else { RAISED_HOVER });
     let x = egui::lerp(rect.left() + 11.0..=rect.right() - 11.0, t);
-    p.circle_filled(Pos2::new(x, rect.center().y), 8.0, Color32::WHITE);
+    p.circle_filled(Pos2::new(x, rect.center().y), 8.0, if *on { Color32::WHITE } else { DIM });
     resp
+}
+
+/// Left-aligned label column shared by every settings row.
+fn row_label(ui: &mut egui::Ui, text: &str) {
+    ui.allocate_ui_with_layout(Vec2::new(150.0, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.set_min_width(150.0);
+        ui.label(RichText::new(text).color(DIM));
+    });
 }
 
 /// Label on the left, slider filling the row.
 fn slider_row<N: egui::emath::Numeric>(ui: &mut egui::Ui, label: &str, v: &mut N, r: std::ops::RangeInclusive<N>, suffix: &str) -> egui::Response {
     ui.horizontal(|ui| {
-        ui.add_sized([150.0, 20.0], egui::Label::new(label));
+        row_label(ui, label);
         ui.spacing_mut().slider_width = (ui.available_width() - 90.0).max(80.0);
         ui.add(egui::Slider::new(v, r).suffix(suffix))
     })
@@ -363,20 +518,8 @@ fn paint_curve(p: &egui::Painter, rect: Rect, bands: &[Band; 7], color: Color32,
         p.line_segment([Pos2::new(x, y0), Pos2::new(x, y)], Stroke::new(2.2, color.gamma_multiply(0.25)));
         pts.push(Pos2::new(x, y));
     }
-    p.line_segment([Pos2::new(rect.left(), y0), Pos2::new(rect.right(), y0)], Stroke::new(1.0, Color32::from_gray(60)));
+    p.line_segment([Pos2::new(rect.left(), y0), Pos2::new(rect.right(), y0)], Stroke::new(1.0, LINE));
     p.add(egui::Shape::line(pts, Stroke::new(2.0, color)));
-}
-
-/// Gauge arc: t runs 0..1 over 270°, starting bottom-left and going clockwise.
-fn arc(p: &egui::Painter, c: Pos2, r: f32, t0: f32, t1: f32, stroke: Stroke) {
-    let n = ((t1 - t0) * 90.0).ceil().max(2.0) as usize;
-    let pts = (0..=n)
-        .map(|i| {
-            let a = (135.0 + 270.0 * (t0 + (t1 - t0) * i as f32 / n as f32)).to_radians();
-            c + r * Vec2::new(a.cos(), a.sin())
-        })
-        .collect();
-    p.add(egui::Shape::line(pts, stroke));
 }
 
 fn x_of_freq(rect: Rect, f: f32) -> f32 {
@@ -392,162 +535,315 @@ impl eframe::App for App {
             ui.ctx().request_repaint_after(Duration::from_millis(80));
         }
 
-        egui::Panel::left("meter").exact_size(200.0).resizable(false).show(ui, |ui| self.side(ui));
+        egui::Panel::top("top").frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::symmetric(20, 12))).show(ui, |ui| self.top_bar(ui));
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                for (t, name) in [(Tab::Basics, "Основное"), (Tab::Tuning, "Звук"), (Tab::Lights, "Подсветка"), (Tab::Wizard, "Мастер уровня")] {
-                    let sel = self.tab == t;
-                    let txt = RichText::new(name).size(15.5).color(if sel { ACCENT_SOFT } else { DIM });
-                    let fill = if sel { RING_BG } else { Color32::TRANSPARENT };
-                    let r = ui.add(egui::Button::new(txt).fill(fill).stroke(Stroke::NONE).corner_radius(18).min_size(Vec2::new(0.0, 34.0)));
-                    if r.clicked() {
-                        self.tab = t;
-                    }
-                }
-            });
-            ui.add_space(12.0);
-
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin { left: 20, right: 20, top: 4, bottom: 0 })).show(ui, |ui| {
             if let Some(m) = self.msg.clone() {
-                ui.horizontal(|ui| {
-                    ui.colored_label(RED, m);
-                    if ui.small_button("✕").clicked() {
-                        self.msg = None;
-                    }
+                egui::Frame::new().fill(RED.gamma_multiply(0.15)).corner_radius(R_MD).inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.colored_label(RED, m);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(egui::Button::new("✕").frame(false)).on_hover_text("Скрыть").clicked() {
+                                self.msg = None;
+                            }
+                        });
+                    });
                 });
+                ui.add_space(GAP);
             }
 
             if self.s.is_none() {
-                ui.add_space(80.0);
+                ui.add_space(120.0);
                 ui.vertical_centered(|ui| {
-                    ui.label(RichText::new("Микрофон не найден").size(22.0).color(Color32::WHITE));
+                    ui.label(RichText::new("Микрофон не найден").size(22.0).color(TEXT));
                     ui.add_space(6.0);
                     ui.label(RichText::new("Подключите PD200X по USB. Приложение подхватит его само.").color(DIM));
                 });
                 return;
             }
 
-            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.tab {
-                Tab::Basics => self.basics(ui),
-                Tab::Tuning => self.tuning(ui),
-                Tab::Lights => self.lights(ui),
-                Tab::Wizard => self.wizard_ui(ui),
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                self.scenes_row(ui);
+                self.hero(ui);
+                ui.horizontal(|ui| {
+                    for (t, name) in [(Tab::Tuning, "Звук"), (Tab::Basics, "Микрофон и наушники"), (Tab::Lights, "Подсветка"), (Tab::Wizard, "Мастер уровня")] {
+                        let sel = self.tab == t;
+                        let txt = RichText::new(name).size(15.0).color(if sel { ON_ACCENT } else { DIM });
+                        let fill = if sel { ACCENT } else { CARD };
+                        if ui.add(egui::Button::new(txt).fill(fill).stroke(Stroke::NONE).corner_radius(R_PILL).min_size(Vec2::new(0.0, 36.0))).clicked() {
+                            self.tab = t;
+                        }
+                    }
+                });
+                ui.add_space(GAP);
+                match self.tab {
+                    Tab::Basics => self.basics(ui),
+                    Tab::Tuning => self.tuning(ui),
+                    Tab::Lights => self.lights(ui),
+                    Tab::Wizard => self.wizard_ui(ui),
+                }
             });
         });
     }
 }
 
 impl App {
-    fn side(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(14.0);
-        ui.label(RichText::new("PD200X Tuner").size(19.0).strong().color(ACCENT));
+    /// Title and connection on the left; level meter and Mute on the right.
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            let c = if self.s.is_some() { GREEN } else { RED };
+            ui.label(RichText::new("PD200X Tuner").size(19.0).strong().color(ACCENT));
             let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-            ui.painter().circle_filled(r.center(), 4.5, c);
+            ui.painter().circle_filled(r.center(), 4.5, if self.s.is_some() { GREEN } else { RED });
             ui.label(RichText::new(&self.status).size(12.5).color(DIM));
-        });
-        ui.add_space(14.0);
 
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(s) = self.s.as_mut() {
+                    let (txt, fill, c) = if s.mute { ("Микрофон выключен", RED, TEXT) } else { ("Mute", RAISED, TEXT) };
+                    let tip = if s.mute { "Включить микрофон" } else { "Выключить микрофон" };
+                    if ui.add(egui::Button::new(RichText::new(txt).color(c)).fill(fill).corner_radius(R_PILL).min_size(Vec2::new(90.0, 34.0))).on_hover_text(tip).clicked() {
+                        s.mute = !s.mute;
+                        let m = s.mute;
+                        self.dev.send(move |d| d.set_mute(m));
+                    }
+                }
+                ui.add_space(6.0);
+                self.level_meter(ui);
+            });
+        });
+    }
+
+    fn level_meter(&mut self, ui: &mut egui::Ui) {
         let lvl = self.dev.level_db();
         let clipping = self.clip_at.is_some_and(|t| t.elapsed() < Duration::from_secs(3));
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 200.0), Sense::hover());
-        let p = ui.painter();
-        let c = rect.center();
-        let t_of = |db: f32| ((db + 60.0) / 60.0).clamp(0.0, 1.0);
-        let r = 78.0;
-        arc(p, c, r, 0.0, 1.0, Stroke::new(12.0, RING_BG));
-        // Target zone for speech peaks, as a thin outer band.
-        arc(p, c, r + 11.0, t_of(-18.0), t_of(-6.0), Stroke::new(3.0, ACCENT.gamma_multiply(0.6)));
-        let level_color = if lvl >= -6.0 { RED } else if lvl >= -18.0 { ACCENT } else { ACCENT.gamma_multiply(0.7) };
-        if lvl > -60.0 {
-            arc(p, c, r, 0.0, t_of(lvl), Stroke::new(12.0, level_color));
-        }
-        if self.peak > -60.0 {
-            let tp = t_of(self.peak);
-            arc(p, c, r, (tp - 0.008).max(0.0), tp, Stroke::new(12.0, Color32::WHITE));
-        }
         let (word, word_c) = if lvl <= -99.0 {
             ("нет сигнала", DIM)
         } else if clipping {
-            ("перегруз!", RED)
+            ("перегруз, уменьшите gain", RED)
         } else if self.peak >= -18.0 {
-            ("отлично", ACCENT_SOFT)
+            ("отлично", GREEN)
         } else {
             ("тихо", DIM)
         };
-        p.text(c + Vec2::new(0.0, -14.0), Align2::CENTER_CENTER, if lvl <= -99.0 { "—".to_string() } else { format!("{lvl:.0}") }, FontId::proportional(34.0), Color32::WHITE);
-        p.text(c + Vec2::new(0.0, 14.0), Align2::CENTER_CENTER, "dB", FontId::proportional(12.0), DIM);
-        p.text(c + Vec2::new(0.0, 58.0), Align2::CENTER_CENTER, word, FontId::proportional(13.0), word_c);
-
-        ui.add_space(4.0);
-        ui.vertical_centered(|ui| {
-            if clipping {
-                ui.colored_label(RED, "Уменьшите gain");
-            } else {
-                ui.label(RichText::new("Пики голоса — в фиолетовой\nполосе снаружи кольца").size(12.0).color(DIM));
-            }
-        });
-        ui.add_space(10.0);
-
-        let Some(s) = self.s.as_mut() else { return };
-        let (txt, fill, txt_c) = if s.mute { ("Микрофон выключен", RED, Color32::WHITE) } else { ("Микрофон включён", RING_BG, ACCENT_SOFT) };
-        if ui.add_sized([ui.available_width(), 40.0], egui::Button::new(RichText::new(txt).color(txt_c)).fill(fill).corner_radius(20)).clicked() {
-            s.mute = !s.mute;
-            let m = s.mute;
-            self.dev.send(move |d| d.set_mute(m));
+        ui.label(RichText::new(word).size(12.5).color(word_c));
+        ui.label(RichText::new(if lvl <= -99.0 { "— dB".to_string() } else { format!("{lvl:.0} dB") }).size(14.0).monospace());
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(220.0, 12.0), Sense::hover());
+        resp.on_hover_text("Уровень голоса. Пики речи должны попадать в подсвеченную зону.");
+        let p = ui.painter();
+        let x = |db: f32| rect.left() + rect.width() * ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+        p.rect_filled(rect, 6.0, RAISED);
+        p.rect_filled(Rect::from_x_y_ranges(x(-18.0)..=x(-6.0), rect.y_range()), 0.0, ACCENT.gamma_multiply(0.18));
+        if lvl > -60.0 {
+            let c = if lvl >= -6.0 { RED } else if lvl >= -18.0 { GREEN } else { ACCENT };
+            p.rect_filled(Rect::from_x_y_ranges(rect.left()..=x(lvl), rect.y_range()), 6.0, c);
+        }
+        if self.peak > -60.0 {
+            let px = x(self.peak);
+            p.line_segment([Pos2::new(px, rect.top() + 1.0), Pos2::new(px, rect.bottom() - 1.0)], Stroke::new(2.0, TEXT));
         }
     }
 
-    fn current_preset(&self, s: &Snapshot) -> Option<&Preset> {
-        self.builtins.iter().chain(self.cfg.presets.iter()).find(|p| eq::same(&p.bands, &s.eq))
-    }
-
-    /// Glanceable tiles with the current state; a click opens the matching tab.
-    fn overview(&mut self, ui: &mut egui::Ui) {
-        let Some(s) = self.s.as_ref() else { return };
-        let preset = self.current_preset(s).map_or("Свой".to_string(), |p| p.name.clone());
-        let on_off = |on: bool| if on { "Вкл" } else { "Выкл" }.to_string();
-        let color = if !s.rgb_on { "Выкл".into() } else { RGB_NAMES.get(s.rgb_color as usize).map_or("Радуга", |c| c.0).to_string() };
-        let tiles: [(&str, String, Option<Tab>); 6] = [
-            ("Gain", s.gain.to_string(), Some(Tab::Wizard)),
-            ("Пресет", preset, Some(Tab::Tuning)),
-            ("Шумодав", if s.nc { s.nc_strength.to_string() } else { "Выкл".into() }, None),
-            ("Компрессор", if s.comp_on { format!("{:.0} dB", s.comp_db) } else { "Выкл".into() }, Some(Tab::Tuning)),
-            ("Слышать себя", on_off(self.cfg.soft_monitor || s.monitor), None),
-            ("Подсветка", color, Some(Tab::Lights)),
-        ];
-        let mut go = None;
-        for row in tiles.chunks(3) {
-            ui.columns(3, |cols| {
-                for (col, (label, value, tab)) in cols.iter_mut().zip(row) {
-                    let r = egui::Frame::new().fill(CARD).corner_radius(14).inner_margin(egui::Margin::symmetric(14, 10)).show(col, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(RichText::new(*label).size(12.5).color(DIM));
-                        ui.label(RichText::new(value).size(20.0).color(ACCENT_SOFT));
-                    });
-                    if let Some(t) = tab {
-                        let resp = col.interact(r.response.rect, col.scope_id().with(label), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-                        if resp.hovered() {
-                            col.painter().rect_stroke(r.response.rect, 14.0, Stroke::new(1.0, ACCENT.gamma_multiply(0.6)), egui::StrokeKind::Inside);
-                        }
-                        if resp.clicked() {
-                            go = Some(*t);
-                        }
-                    }
+    /// Scene cards: click applies everything, right-click to overwrite, rename or delete.
+    fn scenes_row(&mut self, ui: &mut egui::Ui) {
+        let Some(s) = self.s.clone() else { return };
+        let soft = self.cfg.soft_monitor;
+        let n = self.cfg.scenes.len();
+        let w = ((ui.available_width() - GAP * n as f32 - 64.0) / n.max(1) as f32).clamp(120.0, 200.0);
+        let mut apply = None;
+        let mut overwrite = None;
+        let mut delete = None;
+        let mut add = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = GAP;
+            for (i, sc) in self.cfg.scenes.iter().enumerate() {
+                let active = self.cfg.active_scene == Some(i);
+                let same = sc.matches(&s, soft);
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 72.0), Sense::click());
+                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Клик: включить сцену. Правый клик: сохранить сюда, переименовать, удалить.");
+                let p = ui.painter();
+                let (fill, title_c, sub_c) = if active && same { (ACCENT, ON_ACCENT, ON_ACCENT) } else { (if resp.hovered() { RAISED } else { CARD }, TEXT, DIM) };
+                p.rect_filled(rect, R_LG as f32, fill);
+                if active && !same {
+                    p.rect_stroke(rect, R_LG as f32, Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
                 }
+                let preset = self.builtins.iter().chain(self.cfg.presets.iter()).find(|p| eq::same(&p.bands, &sc.eq)).map_or("свой звук", |p| p.name.as_str());
+                let sub = if active && same { "Включена".to_string() } else if active { "Изменена".to_string() } else { preset.to_string() };
+                p.text(rect.left_top() + Vec2::new(16.0, 22.0), Align2::LEFT_CENTER, &sc.name, FontId::proportional(16.0), title_c);
+                p.text(rect.left_top() + Vec2::new(16.0, 48.0), Align2::LEFT_CENTER, sub, FontId::proportional(12.5), sub_c);
+                if resp.clicked() {
+                    apply = Some(i);
+                }
+                resp.context_menu(|ui| {
+                    if ui.button("Сохранить текущие настройки сюда").clicked() {
+                        overwrite = Some(i);
+                        ui.close();
+                    }
+                    if ui.button("Переименовать").clicked() {
+                        self.renaming = Some((i, sc.name.clone()));
+                        ui.close();
+                    }
+                    if ui.button("Удалить").clicked() {
+                        delete = Some(i);
+                        ui.close();
+                    }
+                });
+            }
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(64.0, 72.0), Sense::click());
+            let resp = resp.on_hover_text("Новая сцена из текущих настроек");
+            let p = ui.painter();
+            p.rect_stroke(rect, R_LG as f32, Stroke::new(1.5, if resp.hovered() { ACCENT } else { LINE }), egui::StrokeKind::Inside);
+            p.text(rect.center(), Align2::CENTER_CENTER, "+", FontId::proportional(26.0), if resp.hovered() { ACCENT } else { DIM });
+            add = resp.clicked();
+        });
+
+        // Rename editor, shown under the row while active.
+        if let Some((i, mut name)) = self.renaming.take() {
+            let mut done = false;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Название сцены").color(DIM));
+                let r = ui.add(egui::TextEdit::singleline(&mut name).desired_width(220.0));
+                r.request_focus();
+                done = primary_button(ui, "Готово").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
             });
-            ui.add_space(4.0);
+            if done && !name.trim().is_empty() {
+                if let Some(sc) = self.cfg.scenes.get_mut(i) {
+                    sc.name = name.trim().to_string();
+                }
+                self.save_cfg();
+            } else if !done {
+                self.renaming = Some((i, name));
+            }
         }
-        if let Some(t) = go {
-            self.tab = t;
+
+        // The active scene was changed by hand: offer to keep or undo it.
+        if let Some(i) = self.cfg.active_scene.filter(|&i| i < n) {
+            if !self.cfg.scenes[i].matches(&s, soft) {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("Настройки отличаются от сцены «{}».", self.cfg.scenes[i].name)).color(DIM));
+                    if ui.button("Сохранить в сцену").clicked() {
+                        overwrite = Some(i);
+                    }
+                    if ui.button("Вернуть как было").clicked() {
+                        apply = Some(i);
+                    }
+                });
+            }
         }
-        ui.add_space(8.0);
+        ui.add_space(GAP);
+
+        if let Some(i) = overwrite {
+            let name = self.cfg.scenes[i].name.clone();
+            self.cfg.scenes[i] = Scene::capture(&name, &s, soft);
+            self.cfg.active_scene = Some(i);
+            self.save_cfg();
+        }
+        if add {
+            let name = format!("Сцена {}", n + 1);
+            self.cfg.scenes.push(Scene::capture(&name, &s, soft));
+            self.cfg.active_scene = Some(n);
+            self.renaming = Some((n, name));
+            self.save_cfg();
+        }
+        if let Some(i) = delete {
+            self.cfg.scenes.remove(i);
+            self.cfg.active_scene = match self.cfg.active_scene {
+                Some(a) if a == i => None,
+                Some(a) if a > i => Some(a - 1),
+                a => a,
+            };
+            self.save_cfg();
+        }
+        if let Some(i) = apply {
+            self.apply_scene(i);
+        }
+    }
+
+    fn apply_scene(&mut self, i: usize) {
+        let Some(sc) = self.cfg.scenes.get(i).cloned() else { return };
+        if let Some(s) = self.s.as_mut() {
+            sc.put_into(s);
+        }
+        let hw = sc.clone();
+        self.dev.send(move |d| {
+            BANDS.iter().zip(hw.eq).try_for_each(|(b, p)| d.set_eq_band(*b, &p.params()))?;
+            d.set_mic_gain(hw.gain)?;
+            d.set_noise_cancellation(hw.nc)?;
+            d.set_nc_strength(hw.nc_strength)?;
+            device::dynamics(d, false, hw.comp_on, hw.comp_db)?;
+            device::dynamics(d, true, hw.lim_on, hw.lim_db)?;
+            d.set_rgb_enabled(hw.rgb_on)?;
+            d.set_rgb_color(rgb_hw(hw.rgb_color))?;
+            d.set_rgb_brightness(hw.rgb_bright)
+        });
+        if sc.soft_monitor != self.cfg.soft_monitor {
+            self.cfg.soft_monitor = sc.soft_monitor;
+            self.restart_monitor();
+        }
+        self.cfg.active_scene = Some(i);
+        self.save_cfg();
+    }
+
+    fn save_cfg(&mut self) {
+        if let Err(e) = self.cfg.save() {
+            self.msg = Some(e);
+        }
+    }
+
+    /// Live spectrum of the voice with the EQ curve drawn over it.
+    fn hero(&mut self, ui: &mut egui::Ui) {
+        let Some(s) = self.s.as_ref() else { return };
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 220.0), Sense::hover());
+        let p = ui.painter().clone();
+        p.rect_filled(rect, R_LG as f32, WELL);
+        let plot = Rect::from_min_max(rect.min + Vec2::new(18.0, 52.0), rect.max - Vec2::new(18.0, 26.0));
+        for (f, label) in [(100.0, "100 Гц"), (1000.0, "1 кГц"), (10000.0, "10 кГц")] {
+            let x = x_of_freq(plot, f);
+            p.line_segment([Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())], Stroke::new(1.0, LINE.gamma_multiply(0.7)));
+            p.text(Pos2::new(x, plot.bottom() + 12.0), Align2::CENTER_CENTER, label, FontId::proportional(11.0), DIM);
+        }
+        match &self.spectrum {
+            Some(sp) => {
+                let bins = sp.bins.lock().unwrap().clone();
+                let bw = (plot.width() / audio::SPEC_BINS as f32 * 0.62).max(3.0);
+                for (i, db) in bins.iter().enumerate() {
+                    let t = ((db + 100.0) / 85.0).clamp(0.02, 1.0);
+                    let x = x_of_freq(plot, audio::spec_freq(i));
+                    let bar = Rect::from_x_y_ranges(x - bw / 2.0..=x + bw / 2.0, plot.bottom() - plot.height() * t..=plot.bottom());
+                    p.rect_filled(bar, bw / 2.0, ACCENT.gamma_multiply(0.18 + 0.5 * t));
+                }
+            }
+            None => {
+                p.text(plot.center(), Align2::CENTER_CENTER, "Нет звука с PD200X в Windows: спектр недоступен", FontId::proportional(13.0), DIM);
+            }
+        }
+        // EQ curve: 0 dB in the middle, ±15 dB to the edges.
+        let n = (plot.width() / 3.0) as usize;
+        let pts: Vec<Pos2> = (0..=n)
+            .map(|i| {
+                let x = plot.left() + plot.width() * i as f32 / n as f32;
+                let f = 20.0 * 1000f32.powf(i as f32 / n as f32);
+                Pos2::new(x, plot.center().y - (eq::response_db(&s.eq, f) / 15.0).clamp(-1.0, 1.0) * plot.height() * 0.5)
+            })
+            .collect();
+        p.add(egui::Shape::line(pts, Stroke::new(3.0, ACCENT)));
+
+        let preset = self.builtins.iter().chain(self.cfg.presets.iter()).find(|p| eq::same(&p.bands, &s.eq)).map_or("свой звук".to_string(), |p| p.name.clone());
+        // Painted and hit-tested by hand: ui.put() would move the layout cursor back up here.
+        let label = format!("Звук: {preset}  ›");
+        let galley = p.layout_no_wrap(label, FontId::proportional(14.0), TEXT);
+        let chip = Rect::from_min_size(rect.min + Vec2::new(14.0, 12.0), Vec2::new(galley.size().x + 28.0, 30.0));
+        let resp = ui.interact(chip, ui.scope_id().with("hero_chip"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Открыть пресеты эквалайзера");
+        p.rect_filled(chip, 15.0, if resp.hovered() { RAISED_HOVER } else { RAISED });
+        p.galley(chip.left_center() + Vec2::new(14.0, -galley.size().y / 2.0), galley, TEXT);
+        if resp.clicked() {
+            self.tab = Tab::Tuning;
+        }
+        p.text(rect.right_top() + Vec2::new(-18.0, 27.0), Align2::RIGHT_CENTER, "живой спектр голоса · линия = эквалайзер", FontId::proportional(12.0), DIM);
+        ui.add_space(GAP);
     }
 
     fn basics(&mut self, ui: &mut egui::Ui) {
-        self.overview(ui);
         let Some(s) = self.s.as_mut() else { return };
         let dev = &self.dev;
 
@@ -569,13 +865,13 @@ impl App {
         });
 
         card(ui, "Наушники в разъёме микрофона", "Эти настройки работают только для наушников, подключённых в разъём 3.5 мм на самом PD200X. Мониторинг выводит туда ваш голос прямо из микрофона, без задержки.\n\nНаушники подключены к компьютеру (USB, Bluetooth, разъём на материнской плате)? Тогда включите прослушивание в Windows: Параметры звука → Другие параметры звука → Запись → PD200X → Свойства → Прослушать → «Прослушивать с данного устройства» и выберите свои наушники. Задержка будет небольшой, но заметной.", |ui| {
-            ui.label(RichText::new("Только для наушников в разъёме 3.5 мм на микрофоне. Наушники в компьютере — см. (?)").size(12.5).color(DIM));
+            ui.label(RichText::new("Только для наушников в разъёме 3.5 мм на микрофоне. Наушники в компьютере — наведите на «?».").size(12.5).color(DIM));
             if slider_row(ui, "Громкость", &mut s.headphone, 0..=100, "").changed() {
                 let v = s.headphone;
                 dev.send(move |d| d.set_headphone_volume(v));
             }
             ui.horizontal(|ui| {
-                ui.add_sized([150.0, 20.0], egui::Label::new("Слышать себя"));
+                row_label(ui, "Слышать себя");
                 if toggle(ui, &mut s.monitor).changed() {
                     let m = s.monitor;
                     dev.send(move |d| d.set_mic_monitor(m));
@@ -603,8 +899,8 @@ impl App {
             ui.horizontal(|ui| {
                 let busy = rec.recording();
                 let label = if busy { "Стоп" } else { "Записать" };
-                let fill = if busy { RED } else { Color32::from_rgb(48, 48, 56) };
-                if ui.add(egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(fill).min_size(Vec2::new(110.0, 34.0))).clicked() {
+                let fill = if busy { RED } else { RAISED };
+                if ui.add(egui::Button::new(RichText::new(label).color(TEXT)).fill(fill).min_size(Vec2::new(110.0, 34.0))).clicked() {
                     if busy {
                         rec.stop();
                     } else if let Err(e) = rec.start() {
@@ -645,10 +941,10 @@ impl App {
             None => ("Свои настройки".to_string(), "Эквалайзер настроен вручную. Сохраните, если нравится, чтобы не потерять."),
         };
         card(ui, "Эквалайзер", "Наведите на пресет, чтобы прочитать, для чего он. Клик — применить, звук меняется сразу. Правый клик по своему пресету — удалить.", |ui| {
-            egui::Frame::new().fill(RING_BG).corner_radius(12).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
+            egui::Frame::new().fill(RAISED).corner_radius(R_MD).inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(RichText::new(format!("Сейчас: {cur_name}")).size(16.0).color(ACCENT_SOFT));
-                ui.label(RichText::new(cur_about).color(Color32::from_gray(200)));
+                ui.label(RichText::new(cur_about).color(DIM));
             });
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
@@ -666,11 +962,11 @@ impl App {
                     let thumb = Rect::from_min_size(rect.min, Vec2::new(128.0, 72.0));
                     let active = eq::same(&p.bands, &s.eq);
                     let painter = ui.painter();
-                    painter.rect_filled(thumb, 8.0, Color32::from_rgb(16, 16, 20));
+                    painter.rect_filled(thumb, R_MD as f32, WELL);
                     paint_curve(painter, thumb.shrink(6.0), &p.bands, TILE_COLORS[i % 8], 15.0);
-                    let border = if active { Stroke::new(2.0, ACCENT) } else if resp.hovered() { Stroke::new(1.0, Color32::from_gray(110)) } else { Stroke::new(1.0, Color32::from_gray(55)) };
-                    painter.rect_stroke(thumb, 8.0, border, egui::StrokeKind::Inside);
-                    painter.text(Pos2::new(rect.center().x, rect.bottom() - 12.0), Align2::CENTER_CENTER, &p.name, FontId::proportional(13.0), if active { Color32::WHITE } else { DIM });
+                    let border = if active { Stroke::new(2.0, ACCENT) } else if resp.hovered() { Stroke::new(1.0, ACCENT.gamma_multiply(0.5)) } else { Stroke::new(1.0, LINE) };
+                    painter.rect_stroke(thumb, R_MD as f32, border, egui::StrokeKind::Inside);
+                    painter.text(Pos2::new(rect.center().x, rect.bottom() - 12.0), Align2::CENTER_CENTER, &p.name, FontId::proportional(13.0), if active { TEXT } else { DIM });
                     if resp.clicked() {
                         apply = Some(p.bands);
                     }
@@ -737,11 +1033,11 @@ impl App {
         card(ui, "Ручная настройка EQ", "5 полос с регулируемой формой и частотой, срез низов (HPF) и срез верхов (LPF). Изменения сразу применяются в микрофоне.", |ui| {
             let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 170.0), Sense::hover());
             let painter = ui.painter();
-            painter.rect_filled(rect, 8.0, Color32::from_rgb(16, 16, 20));
+            painter.rect_filled(rect, R_MD as f32, WELL);
             let plot = rect.shrink2(Vec2::new(10.0, 14.0));
             for f in [50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0] {
                 let x = x_of_freq(plot, f);
-                painter.line_segment([Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())], Stroke::new(1.0, Color32::from_gray(38)));
+                painter.line_segment([Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())], Stroke::new(1.0, LINE.gamma_multiply(0.6)));
                 let label = if f >= 1000.0 { format!("{}k", f / 1000.0) } else { format!("{f}") };
                 painter.text(Pos2::new(x + 3.0, plot.bottom() + 2.0), Align2::LEFT_CENTER, label, FontId::proportional(10.0), DIM);
             }
@@ -754,7 +1050,7 @@ impl App {
                 let x = x_of_freq(plot, b.freq as f32);
                 let y = plot.center().y - (eq::response_db(&s.eq, b.freq as f32) / 15.0).clamp(-1.0, 1.0) * plot.height() * 0.5;
                 let c = if i == *band { Color32::WHITE } else { ACCENT };
-                painter.circle(Pos2::new(x, y), 7.0, Color32::from_rgb(16, 16, 20), Stroke::new(2.0, c));
+                painter.circle(Pos2::new(x, y), 7.0, WELL, Stroke::new(2.0, c));
                 painter.text(Pos2::new(x, y), Align2::CENTER_CENTER, ["1", "2", "3", "4", "5", "H", "L"][i], FontId::proportional(9.0), c);
             }
 
@@ -762,7 +1058,7 @@ impl App {
             ui.horizontal(|ui| {
                 for (i, name) in ["1", "2", "3", "4", "5", "HPF", "LPF"].iter().enumerate() {
                     let on = s.eq[i].on;
-                    let txt = RichText::new(*name).color(if on { Color32::WHITE } else { DIM });
+                    let txt = RichText::new(*name).color(if on { TEXT } else { DIM });
                     if ui.add(egui::Button::selectable(*band == i, txt).min_size(Vec2::new(46.0, 28.0))).clicked() {
                         *band = i;
                     }
@@ -773,7 +1069,7 @@ impl App {
             let b = &mut s.eq[i];
             let before = *b;
             ui.horizontal(|ui| {
-                ui.add_sized([150.0, 20.0], egui::Label::new("Включена"));
+                row_label(ui, "Включена");
                 toggle(ui, &mut b.on);
                 if i < 5 {
                     ui.add_space(20.0);
@@ -806,7 +1102,7 @@ impl App {
                 let (on, val, name, range) = if limiter { (&mut s.lim_on, &mut s.lim_db, "Лимитер", -40.0..=0.0) } else { (&mut s.comp_on, &mut s.comp_db, "Компрессор", -80.0..=0.0) };
                 let mut changed = false;
                 ui.horizontal(|ui| {
-                    ui.add_sized([150.0, 20.0], egui::Label::new(name));
+                    row_label(ui, name);
                     changed |= toggle(ui, on).changed();
                     ui.spacing_mut().slider_width = (ui.available_width() - 100.0).max(80.0);
                     changed |= ui.add_enabled(*on, egui::Slider::new(val, range).suffix(" dB").fixed_decimals(1)).changed();
@@ -826,14 +1122,14 @@ impl App {
         let msg = &mut self.msg;
         card(ui, "Подсветка кольца", "«Реагировать на mute»: кольцо меняет цвет, когда микрофон выключен.", |ui| {
             ui.horizontal(|ui| {
-                ui.add_sized([150.0, 20.0], egui::Label::new("Включена"));
+                row_label(ui, "Включена");
                 if toggle(ui, &mut s.rgb_on).changed() {
                     let v = s.rgb_on;
                     dev.send(move |d| d.set_rgb_enabled(v));
                 }
             });
             ui.horizontal(|ui| {
-                ui.add_sized([150.0, 20.0], egui::Label::new("Реагировать на mute"));
+                row_label(ui, "Реагировать на mute");
                 if toggle(ui, &mut cfg.linkage).changed() {
                     let v = cfg.linkage;
                     dev.send(move |d| d.set_lighting_linkage(v));
@@ -845,7 +1141,7 @@ impl App {
             ui.add_space(8.0);
             ui.add_enabled_ui(s.rgb_on, |ui| {
                 ui.horizontal(|ui| {
-                    ui.add_sized([150.0, 20.0], egui::Label::new("Цвет"));
+                    row_label(ui, "Цвет");
                     for i in 0..9u16 {
                         let (r, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
                         let p = ui.painter();
@@ -865,7 +1161,7 @@ impl App {
                         let tip = if i < 8 { RGB_NAMES[i as usize].0 } else { "Радуга" };
                         if resp.on_hover_text(tip).clicked() {
                             s.rgb_color = i;
-                            let c = [pd200x::RgbColor::White, pd200x::RgbColor::Red, pd200x::RgbColor::Orange, pd200x::RgbColor::Yellow, pd200x::RgbColor::Green, pd200x::RgbColor::Cyan, pd200x::RgbColor::Blue, pd200x::RgbColor::Purple, pd200x::RgbColor::Rainbow][i as usize];
+                            let c = rgb_hw(i);
                             dev.send(move |d| d.set_rgb_color(c));
                         }
                     }
@@ -896,7 +1192,7 @@ impl App {
             let fresh = || Wizard { phase: Phase::Silence, since: Instant::now(), values: vec![] };
             match &self.wizard {
                 None => {
-                    if ui.add(egui::Button::new(RichText::new("Начать").color(Color32::BLACK)).fill(ACCENT).min_size(Vec2::new(140.0, 36.0))).clicked() {
+                    if primary_button(ui, "Начать").clicked() {
                         next = Some(Some(fresh()));
                     }
                 }
@@ -904,13 +1200,13 @@ impl App {
                     let t = w.since.elapsed().as_secs_f32();
                     match w.phase {
                         Phase::Silence => {
-                            ui.label(RichText::new("1/2  Помолчите…").size(18.0).color(Color32::WHITE));
-                            ui.add(egui::ProgressBar::new(t / SILENCE_SECS).fill(ACCENT));
+                            ui.label(RichText::new("1/2  Помолчите…").size(18.0).color(TEXT));
+                            ui.add(egui::ProgressBar::new(t / SILENCE_SECS).fill(ACCENT).corner_radius(R_PILL));
                         }
                         Phase::Speech { .. } => {
-                            ui.label(RichText::new("2/2  Говорите обычным голосом, как на стриме").size(18.0).color(Color32::WHITE));
+                            ui.label(RichText::new("2/2  Говорите обычным голосом, как на стриме").size(18.0).color(TEXT));
                             ui.label(RichText::new("Например: «Всем привет, сегодня проверяем звук. Раз, два, три, четыре, пять».").color(DIM));
-                            ui.add(egui::ProgressBar::new(t / SPEECH_SECS).fill(ACCENT));
+                            ui.add(egui::ProgressBar::new(t / SPEECH_SECS).fill(ACCENT).corner_radius(R_PILL));
                         }
                         Phase::Done { noise, peak, gain } => {
                             let (new_gain, nc) = propose(gain, noise, peak);
@@ -922,7 +1218,7 @@ impl App {
                                 if peak > -1.0 {
                                     ui.colored_label(RED, "Был перегруз: gain слишком высокий.");
                                 }
-                                ui.label(RichText::new(format!("Рекомендую gain {new_gain}")).size(17.0).color(Color32::WHITE));
+                                ui.label(RichText::new(format!("Рекомендую gain {new_gain}")).size(17.0).color(TEXT));
                                 if new_gain == 100 && peak + (100.0 - gain as f32) * DB_PER_STEP < TARGET_PEAK - 3.0 {
                                     ui.colored_label(YELLOW, "Даже на максимуме будет тихо: придвиньтесь ближе к микрофону.");
                                 }
@@ -931,7 +1227,7 @@ impl App {
                                     None => ui.label("Комната тихая: шумоподавление можно не включать или оставить слабым."),
                                 };
                                 ui.add_space(8.0);
-                                if ui.add(egui::Button::new(RichText::new("Применить").color(Color32::BLACK)).fill(ACCENT).min_size(Vec2::new(140.0, 34.0))).clicked() {
+                                if primary_button(ui, "Применить").clicked() {
                                     s.gain = new_gain;
                                     dev.send(move |d| d.set_mic_gain(new_gain));
                                     if let Some(v) = nc {
@@ -973,6 +1269,40 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn snap() -> Snapshot {
+        Snapshot {
+            mute: false,
+            gain: 60,
+            monitor: false,
+            headphone: 80,
+            nc: false,
+            nc_strength: 0,
+            comp_on: false,
+            comp_db: -20.0,
+            lim_on: false,
+            lim_db: -5.0,
+            rgb_on: true,
+            rgb_bright: 50,
+            rgb_color: 7,
+            eq: eq::builtins()[4].bands,
+        }
+    }
+
+    #[test]
+    fn scene_matches_after_applying_and_not_after_a_change() {
+        let presets = eq::builtins();
+        let scenes = default_scenes(&snap(), &presets, false);
+        assert_eq!(scenes.len(), 4);
+        let mut s = snap();
+        assert!(!scenes[0].matches(&s, false));
+        scenes[0].put_into(&mut s);
+        assert!(scenes[0].matches(&s, false));
+        assert!(!scenes[0].matches(&s, true), "hearing yourself is part of the scene");
+        s.gain += 1;
+        assert!(!scenes[0].matches(&s, false));
+        assert_ne!(scenes[0].eq, scenes[1].eq, "Стрим and Discord sound different");
+    }
 
     #[test]
     fn quiet_voice_raises_gain_by_the_missing_db() {
