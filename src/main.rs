@@ -108,6 +108,9 @@ struct Config {
     quit_on_close: bool,
     #[serde(default)]
     hotkeys_off: bool,
+    /// Shortcuts: Mute, then scenes 1…9; "" = not set, empty list = defaults.
+    #[serde(default)]
+    hotkey_keys: Vec<String>,
 }
 
 /// Everything one click on a scene card sets: sound, gain, dynamics, lights, hearing yourself.
@@ -278,6 +281,8 @@ struct App {
     confirm_reinstall: bool,
     tray: Option<tray::Tray>,
     hotkeys: Option<hotkeys::Hotkeys>,
+    /// Shortcut slot waiting for the user to press new keys.
+    picking_key: Option<usize>,
     autostart: bool,
     /// Started by Windows at login: hide to the tray once the window is up.
     start_hidden: bool,
@@ -350,6 +355,7 @@ impl App {
             renaming: None,
             tray: None,
             hotkeys: None,
+            picking_key: None,
             autostart: tray::autostart_enabled(),
             start_hidden: std::env::args().any(|a| a == tray::HIDDEN_FLAG),
             frames: 0,
@@ -359,7 +365,7 @@ impl App {
     }
 
     fn with_tray(mut self, ctx: egui::Context) -> App {
-        match hotkeys::Hotkeys::new(ctx.clone()) {
+        match hotkeys::Hotkeys::new(ctx.clone(), &self.cfg.hotkey_keys) {
             Ok(mut h) => {
                 h.set_enabled(!self.cfg.hotkeys_off);
                 self.hotkeys = Some(h);
@@ -475,7 +481,7 @@ impl App {
     }
 
     fn tick(&mut self) {
-        let actions: Vec<hotkeys::Action> = self.hotkeys.as_ref().map(|h| h.rx.try_iter().collect()).unwrap_or_default();
+        let actions = self.hotkeys.as_ref().map(|h| h.actions()).unwrap_or_default();
         for a in actions {
             match a {
                 hotkeys::Action::Mute => self.toggle_mute(),
@@ -763,7 +769,7 @@ impl App {
 
         let Some(s) = self.s.as_mut() else { return };
         let (txt, fill) = if s.mute { ("Микрофон выключен", RED) } else { ("Mute", RAISED) };
-        if ui.add_sized([ui.available_width(), 34.0], egui::Button::new(RichText::new(txt).color(TEXT)).fill(fill)).on_hover_text("Ctrl+Alt+M").clicked() {
+        if ui.add_sized([ui.available_width(), 34.0], egui::Button::new(RichText::new(txt).color(TEXT)).fill(fill)).on_hover_text(self.hotkeys.as_ref().and_then(|h| h.text(0)).unwrap_or("").to_string()).clicked() {
             self.toggle_mute();
         }
     }
@@ -1313,28 +1319,71 @@ impl App {
     }
 
     fn hotkeys_card(&mut self, ui: &mut egui::Ui) {
-        let Some(h) = self.hotkeys.as_mut() else { return };
+        let Some(h) = self.hotkeys.as_ref() else { return };
         let mut on = !self.cfg.hotkeys_off;
         let mut changed = false;
-        card(ui, "Горячие клавиши", "Работают везде, даже когда программа свёрнута в трей. Сцены нумеруются слева направо, как в строке «Сцена».", |ui| {
+        let mut pick = self.picking_key;
+        let mut result: Option<(usize, Option<String>)> = None;
+        let scenes: Vec<String> = self.cfg.scenes.iter().take(hotkeys::SLOTS - 1).map(|s| s.name.clone()).collect();
+        card(ui, "Горячие клавиши", "Работают везде, даже когда программа свёрнута в трей. Нажмите «Изменить», затем нужное сочетание. Delete убирает сочетание, Esc отменяет.", |ui| {
             ui.horizontal(|ui| {
                 row_label(ui, "Включены");
                 changed = toggle(ui, &mut on).changed();
             });
-            ui.horizontal(|ui| {
-                row_label(ui, "Ctrl+Alt+M");
-                ui.label("Mute: выключить или включить микрофон");
-            });
-            ui.horizontal(|ui| {
-                row_label(ui, "Ctrl+Alt+1 … 9");
-                ui.label("Включить сцену 1–9");
-            });
-            if on && !h.taken.is_empty() {
-                ui.colored_label(RED, format!("Заняты другой программой: {}", h.taken.join(", ")));
+            let rows = std::iter::once("Mute".to_string()).chain(scenes.iter().map(|n| format!("Сцена «{n}»")));
+            for (slot, what) in rows.enumerate() {
+                ui.horizontal(|ui| {
+                    row_label(ui, &what);
+                    if pick == Some(slot) {
+                        ui.label(RichText::new("Нажмите сочетание…").color(ACCENT));
+                        ui.input(|i| {
+                            for e in &i.events {
+                                if let egui::Event::Key { key, pressed: true, modifiers, .. } = e {
+                                    match key {
+                                        egui::Key::Escape => pick = None,
+                                        egui::Key::Delete | egui::Key::Backspace => {
+                                            result = Some((slot, None));
+                                            pick = None;
+                                        }
+                                        _ => {
+                                            if let Some(t) = hotkeys::describe(*key, *modifiers) {
+                                                result = Some((slot, Some(t)));
+                                                pick = None;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    } else {
+                        let taken = on && h.taken.contains(&slot);
+                        let text = h.text(slot).unwrap_or("не задано");
+                        ui.add_sized([150.0, 20.0], egui::Label::new(RichText::new(text).color(if taken { RED } else { TEXT })));
+                        if ui.small_button("Изменить").clicked() {
+                            pick = Some(slot);
+                        }
+                        if taken {
+                            ui.colored_label(RED, "занято другой программой");
+                        }
+                    }
+                });
             }
         });
+        self.picking_key = pick;
+        let Some(h) = self.hotkeys.as_mut() else { return };
+        if let Some((slot, text)) = result {
+            match h.set(slot, text.as_deref()) {
+                Ok(()) => {
+                    self.cfg.hotkey_keys = h.texts();
+                    self.save_cfg();
+                }
+                Err(e) => self.msg = Some(e),
+            }
+        }
         if changed {
-            h.set_enabled(on);
+            if let Some(h) = self.hotkeys.as_mut() {
+                h.set_enabled(on);
+            }
             self.cfg.hotkeys_off = !on;
             self.save_cfg();
         }
