@@ -685,7 +685,7 @@ impl eframe::App for App {
             if let Some(m) = self.msg.clone() {
                 ui.horizontal(|ui| {
                     ui.colored_label(RED, m);
-                    if ui.add(egui::Button::new("✕").frame(false)).on_hover_text("Скрыть").clicked() {
+                    if ui.add(egui::Button::new("×").frame(false)).on_hover_text("Скрыть").clicked() {
                         self.msg = None;
                     }
                 });
@@ -704,7 +704,7 @@ impl eframe::App for App {
 
             self.scenes_line(ui);
             ui.add_space(6.0);
-            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt(self.tab as u8).auto_shrink(false).show(ui, |ui| {
                 ui.add_space(8.0);
                 match self.tab {
                     Tab::Basics => self.basics(ui),
@@ -1267,7 +1267,7 @@ impl App {
             });
             ui.add_enabled_ui(has_tray, |ui| {
                 ui.horizontal(|ui| {
-                    row_label(ui, "✕ сворачивает в трей");
+                    row_label(ui, "Крестик прячет в трей");
                     if toggle(ui, &mut keep).changed() {
                         self.cfg.quit_on_close = !keep;
                         self.save_cfg();
