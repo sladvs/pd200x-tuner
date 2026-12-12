@@ -3,6 +3,7 @@
 mod audio;
 mod device;
 mod eq;
+mod updates;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -94,6 +95,7 @@ enum Tab {
     Tuning,
     Lights,
     Wizard,
+    Updates,
 }
 
 enum Phase {
@@ -123,6 +125,7 @@ struct App {
     peak_at: Instant,
     clip_at: Option<Instant>,
     wizard: Option<Wizard>,
+    check: updates::Check,
 }
 
 impl App {
@@ -160,10 +163,16 @@ impl App {
             peak_at: Instant::now(),
             clip_at: None,
             wizard: None,
+            check: updates::Check::Idle,
         }
     }
 
     fn tick(&mut self) {
+        if let updates::Check::Running(rx) = &self.check
+            && let Ok(r) = rx.try_recv()
+        {
+            self.check = updates::Check::Done(r);
+        }
         while let Ok(ev) = self.dev.events.try_recv() {
             match ev {
                 Event::Connected(s) => {
@@ -283,7 +292,7 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ui, |ui| {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                for (t, name) in [(Tab::Basics, "Основное"), (Tab::Tuning, "Звук"), (Tab::Lights, "Подсветка"), (Tab::Wizard, "Мастер уровня")] {
+                for (t, name) in [(Tab::Basics, "Основное"), (Tab::Tuning, "Звук"), (Tab::Lights, "Подсветка"), (Tab::Wizard, "Мастер уровня"), (Tab::Updates, "Обновления")] {
                     let sel = self.tab == t;
                     let txt = RichText::new(name).size(17.0).color(if sel { Color32::WHITE } else { DIM });
                     let r = ui.add(egui::Button::new(txt).frame(false));
@@ -308,7 +317,7 @@ impl eframe::App for App {
                 });
             }
 
-            if self.s.is_none() {
+            if self.s.is_none() && self.tab != Tab::Updates {
                 ui.add_space(80.0);
                 ui.vertical_centered(|ui| {
                     ui.label(RichText::new("Микрофон не найден").size(22.0).color(Color32::WHITE));
@@ -323,6 +332,7 @@ impl eframe::App for App {
                 Tab::Tuning => self.tuning(ui),
                 Tab::Lights => self.lights(ui),
                 Tab::Wizard => self.wizard_ui(ui),
+                Tab::Updates => self.updates_ui(ui),
             });
         });
     }
@@ -689,6 +699,49 @@ impl App {
                     dev.send(move |d| d.set_rgb_brightness(v));
                 }
             });
+        });
+    }
+
+    fn updates_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let fw = self.s.as_ref().and_then(|s| s.fw).map_or("микрофон не подключён".to_string(), device::fw_text);
+        card(ui, "Прошивка микрофона", "Версия берётся из USB-дескриптора (только чтение). Публичного списка версий у Maono нет, поэтому сравнить с «последней» нельзя.", |ui| {
+            ui.label(RichText::new(format!("Текущая версия: {fw}")).size(17.0).color(Color32::WHITE));
+            ui.add_space(6.0);
+            ui.label("Прошивка обновляется только через Maono Link (отдельного файла прошивки нет). Программа не прошивает микрофон — это риск «окирпичить» его.");
+            ui.label("1. Установите Maono Link и подключите PD200X по USB-C.\n2. Меню в правом верхнем углу → «Firmware Upgrade».\n3. Если есть новая версия — нажмите «Firmware Upgrade» и не отключайте USB.\n4. После обновления переподключите микрофон.");
+            if ui.button("Открыть страницу загрузок Maono").clicked() {
+                ctx.open_url(egui::OpenUrl::new_tab("https://maono.com/pages/maono-link-software-download"));
+            }
+        });
+        ui.add_space(12.0);
+        card(ui, "Драйверы", "", |ui| {
+            ui.label("Микрофону драйверы Maono не нужны: он работает на стандартных драйверах Windows (аудио, HID, USB).");
+            ui.label("Драйвер «Maono AI Microphone», который ставит Maono Link, нужен только для его программного AI-шумодава. Эта программа им не пользуется (шумодав микрофона настраивается на вкладке «Звук»).");
+        });
+        ui.add_space(12.0);
+        card(ui, "PD200X Tuner", "Проверка идёт только по кнопке, через GitHub.", |ui| {
+            ui.label(format!("Установлена версия: {}", env!("CARGO_PKG_VERSION")));
+            let busy = matches!(self.check, updates::Check::Running(_));
+            if ui.add_enabled(!busy, egui::Button::new(if busy { "Проверяю…" } else { "Проверить обновление PD200X Tuner" })).clicked() {
+                self.check = updates::start(ctx.clone());
+            }
+            if let updates::Check::Done(r) = &self.check {
+                match r {
+                    Ok(tag) if device::is_newer(tag, env!("CARGO_PKG_VERSION")) => {
+                        ui.colored_label(GREEN, format!("Доступна новая версия: {tag}"));
+                        if ui.button("Открыть страницу загрузки").clicked() {
+                            ctx.open_url(egui::OpenUrl::new_tab(updates::RELEASES_URL));
+                        }
+                    }
+                    Ok(_) => {
+                        ui.label("У вас последняя версия.");
+                    }
+                    Err(e) => {
+                        ui.colored_label(RED, format!("Не удалось проверить: {e}"));
+                    }
+                }
+            }
         });
     }
 
