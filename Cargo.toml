@@ -1,0 +1,20 @@
+[package]
+name = "pd200x-tuner"
+version = "0.1.0"
+description = "Lightweight Windows app for the Maono PD200X microphone"
+license = "MIT"
+edition = "2024"
+
+[dependencies]
+cpal = "0.18"
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "accesskit", "clipboard"] }
+hound = "3.5"
+pd200x = "0.2.0"
+rfd = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
