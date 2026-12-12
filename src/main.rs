@@ -6,6 +6,7 @@ mod eq;
 mod updates;
 
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
@@ -168,10 +169,12 @@ impl App {
     }
 
     fn tick(&mut self) {
-        if let updates::Check::Running(rx) = &self.check
-            && let Ok(r) = rx.try_recv()
-        {
-            self.check = updates::Check::Done(r);
+        if let updates::Check::Running(rx) = &self.check {
+            match rx.try_recv() {
+                Ok(r) => self.check = updates::Check::Done(r),
+                Err(mpsc::TryRecvError::Disconnected) => self.check = updates::Check::Done(Err("проверка прервалась".into())),
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
         }
         while let Ok(ev) = self.dev.events.try_recv() {
             match ev {
@@ -704,7 +707,10 @@ impl App {
 
     fn updates_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        let fw = self.s.as_ref().and_then(|s| s.fw).map_or("микрофон не подключён".to_string(), device::fw_text);
+        let fw = match &self.s {
+            None => "микрофон не подключён".to_string(),
+            Some(s) => s.fw.map_or("не удалось прочитать".to_string(), device::fw_text),
+        };
         card(ui, "Прошивка микрофона", "Версия берётся из USB-дескриптора (только чтение). Публичного списка версий у Maono нет, поэтому сравнить с «последней» нельзя.", |ui| {
             ui.label(RichText::new(format!("Текущая версия: {fw}")).size(17.0).color(Color32::WHITE));
             ui.add_space(6.0);

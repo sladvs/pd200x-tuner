@@ -98,7 +98,7 @@ pub fn fw_text(bcd: u16) -> String {
 /// Compares dotted numeric versions: ignores a leading "v", a "-suffix" and trailing ".0"s.
 pub fn is_newer(latest: &str, current: &str) -> bool {
     let n = |s: &str| {
-        let mut v: Vec<u32> = s.trim_start_matches('v').split('-').next().unwrap_or("").split('.').map(|p| p.parse().unwrap_or(0)).collect();
+        let mut v: Vec<u32> = s.trim().trim_start_matches(['v', 'V']).split('-').next().unwrap_or("").split('.').map(|p| p.chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap_or(0)).collect();
         while v.last() == Some(&0) {
             v.pop();
         }
@@ -199,6 +199,8 @@ mod tests {
         assert!(!super::is_newer("v0.1.0", "0.1.0"));
         assert!(!super::is_newer("1.0.0", "1.0"));
         assert!(super::is_newer("0.2.1-beta", "0.2.0"));
+        assert!(super::is_newer("V1.0.0", "0.9.0"));
+        assert!(super::is_newer("0.2.1rc1", "0.2.0"));
     }
 
     #[test]
