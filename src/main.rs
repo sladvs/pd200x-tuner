@@ -256,6 +256,9 @@ struct App {
     mon_vol: std::sync::Arc<std::sync::atomic::AtomicU32>,
     outputs: Vec<String>,
     spectrum: Option<audio::Spectrum>,
+    /// Last mute value seen from the mic; only a change is applied, so a click in the app
+    /// is not undone by a poll that ran before the mic got the command.
+    hw_mute: u8,
     /// Scene being renamed: index and the text typed so far.
     renaming: Option<(usize, String)>,
 }
@@ -318,6 +321,7 @@ impl App {
             mon_vol: Default::default(),
             outputs: audio::output_names(),
             spectrum: audio::Spectrum::start().ok(),
+            hw_mute: 2,
             renaming: None,
         }
         .with_monitor()
@@ -414,6 +418,13 @@ impl App {
                     self.s = None;
                     self.status = format!("Микрофон не найден ({e})");
                 }
+            }
+        }
+        let m = self.dev.mute.load(std::sync::atomic::Ordering::Relaxed);
+        if m != self.hw_mute {
+            self.hw_mute = m;
+            if let (Some(s), true) = (self.s.as_mut(), m < 2) {
+                s.mute = m == 1;
             }
         }
         let lvl = self.dev.level_db();

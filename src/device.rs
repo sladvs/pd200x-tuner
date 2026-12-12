@@ -2,7 +2,7 @@
 //! level meter and reconnects when the mic is replugged. The UI never waits on USB.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::Duration;
@@ -90,6 +90,9 @@ pub struct Handle {
     pub events: Receiver<Event>,
     /// Latest level in tenths of a dB (dBFS × 10); −1000 = silence.
     pub level: Arc<AtomicI32>,
+    /// Mute as the mic reports it, re-read a few times a second so the button on the mic
+    /// shows up in the app: 0 = on air, 1 = muted, 2 = unknown.
+    pub mute: Arc<AtomicU8>,
 }
 
 impl Handle {
@@ -106,12 +109,15 @@ pub fn spawn(ctx: eframe::egui::Context) -> Handle {
     let (ev_tx, events) = mpsc::channel();
     let level = Arc::new(AtomicI32::new(-1000));
     let lvl = level.clone();
+    let mute = Arc::new(AtomicU8::new(2));
+    let hw_mute = mute.clone();
     thread::spawn(move || {
         let mut told_missing = false;
         loop {
             let mic = match PD200X::open().and_then(|m| read(&m).map(|s| (m, s))) {
                 Ok((m, snap)) => {
                     told_missing = false;
+                    hw_mute.store(snap.mute as u8, Ordering::Relaxed);
                     let _ = ev_tx.send(Event::Connected(Box::new(snap)));
                     ctx.request_repaint();
                     m
@@ -130,6 +136,7 @@ pub fn spawn(ctx: eframe::egui::Context) -> Handle {
                     continue;
                 }
             };
+            let mut tick = 0u32;
             let err = loop {
                 let first = match cmd_rx.recv_timeout(Duration::from_millis(40)) {
                     Ok(c) => Some(c),
@@ -143,15 +150,23 @@ pub fn spawn(ctx: eframe::egui::Context) -> Handle {
                     Ok(v) => lvl.store(v as i32 - 2000, Ordering::Relaxed),
                     Err(e) => break e,
                 }
+                tick = tick.wrapping_add(1);
+                if tick % 6 == 0 {
+                    match mic.get_mute() {
+                        Ok(m) => hw_mute.store(m as u8, Ordering::Relaxed),
+                        Err(e) => break e,
+                    }
+                }
                 ctx.request_repaint();
             };
             lvl.store(-1000, Ordering::Relaxed);
+            hw_mute.store(2, Ordering::Relaxed);
             let _ = ev_tx.send(Event::Disconnected(err.to_string()));
             ctx.request_repaint();
             thread::sleep(Duration::from_millis(500));
         }
     });
-    Handle { tx, events, level }
+    Handle { tx, events, level, mute }
 }
 
 /// Compressor / limiter: enable flag and threshold registers.
