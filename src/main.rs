@@ -53,6 +53,13 @@ struct Config {
     presets: Vec<Preset>,
     /// The linkage register does not read back reliably, so the app remembers it.
     linkage: bool,
+    /// Software monitoring into a computer output (USB headset etc.).
+    #[serde(default)]
+    soft_monitor: bool,
+    #[serde(default)]
+    monitor_out: Option<String>,
+    #[serde(default)]
+    monitor_vol: Option<f32>,
 }
 
 fn config_path() -> Option<PathBuf> {
@@ -123,6 +130,10 @@ struct App {
     peak_at: Instant,
     clip_at: Option<Instant>,
     wizard: Option<Wizard>,
+    monitor: Option<audio::Monitor>,
+    /// Monitor volume as f32 bits, read by the audio thread.
+    mon_vol: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    outputs: Vec<String>,
 }
 
 impl App {
@@ -160,6 +171,83 @@ impl App {
             peak_at: Instant::now(),
             clip_at: None,
             wizard: None,
+            monitor: None,
+            mon_vol: Default::default(),
+            outputs: audio::output_names(),
+        }
+        .with_monitor()
+    }
+
+    fn with_monitor(mut self) -> App {
+        self.mon_vol.store(self.cfg.monitor_vol.unwrap_or(1.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
+        if self.cfg.soft_monitor {
+            self.restart_monitor();
+        }
+        self
+    }
+
+    fn restart_monitor(&mut self) {
+        self.monitor = None;
+        if !self.cfg.soft_monitor {
+            return;
+        }
+        match audio::Monitor::start(self.cfg.monitor_out.as_deref(), self.mon_vol.clone()) {
+            Ok(m) => self.monitor = Some(m),
+            Err(e) => {
+                self.cfg.soft_monitor = false;
+                self.msg = Some(format!("Не удалось включить прослушивание: {e}"));
+            }
+        }
+    }
+
+    fn soft_monitor_card(&mut self, ui: &mut egui::Ui) {
+        let mut restart = false;
+        let mut save = false;
+        card(ui, "Слышать себя через наушники компьютера", "Для наушников, подключённых к компьютеру (USB, Bluetooth, материнская плата). Программа выводит звук PD200X в выбранное устройство уже после всех настроек микрофона: EQ, шумодава, компрессора. Задержка около 20–60 мс. Работает, пока программа открыта (её можно свернуть). Если наушники воткнуты в сам микрофон, используйте переключатель выше, он без задержки.", |ui| {
+            ui.horizontal(|ui| {
+                ui.add_sized([150.0, 20.0], egui::Label::new("Слышать себя"));
+                if toggle(ui, &mut self.cfg.soft_monitor).changed() {
+                    restart = true;
+                    save = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.add_sized([150.0, 20.0], egui::Label::new("Наушники"));
+                let current = self.cfg.monitor_out.clone().unwrap_or_else(|| "По умолчанию в Windows".into());
+                egui::ComboBox::from_id_salt("mon_out").width(320.0).selected_text(current).show_ui(ui, |ui| {
+                    if ui.selectable_label(self.cfg.monitor_out.is_none(), "По умолчанию в Windows").clicked() {
+                        self.cfg.monitor_out = None;
+                        restart = true;
+                        save = true;
+                    }
+                    for name in &self.outputs {
+                        if ui.selectable_label(self.cfg.monitor_out.as_ref() == Some(name), name).clicked() {
+                            self.cfg.monitor_out = Some(name.clone());
+                            restart = true;
+                            save = true;
+                        }
+                    }
+                });
+                if ui.button("Обновить").on_hover_text("Перечитать список устройств, если подключили новые наушники").clicked() {
+                    self.outputs = audio::output_names();
+                }
+            });
+            let mut vol = (self.cfg.monitor_vol.unwrap_or(1.0) * 100.0).round() as u32;
+            let r = slider_row(ui, "Громкость", &mut vol, 0..=200, " %");
+            if r.changed() {
+                let v = vol as f32 / 100.0;
+                self.cfg.monitor_vol = Some(v);
+                self.mon_vol.store(v.to_bits(), std::sync::atomic::Ordering::Relaxed);
+            }
+            save |= r.drag_stopped() || (r.changed() && !r.dragged());
+        });
+        if restart {
+            self.restart_monitor();
+        }
+        if save {
+            if let Err(e) = self.cfg.save() {
+                self.msg = Some(e);
+            }
         }
     }
 
@@ -404,7 +492,8 @@ impl App {
             }
         });
 
-        card(ui, "Наушники", "Мониторинг выводит ваш голос в наушники прямо из микрофона, без задержки.", |ui| {
+        card(ui, "Наушники в разъёме микрофона", "Эти настройки работают только для наушников, подключённых в разъём 3.5 мм на самом PD200X. Мониторинг выводит туда ваш голос прямо из микрофона, без задержки.\n\nНаушники подключены к компьютеру (USB, Bluetooth, разъём на материнской плате)? Тогда включите прослушивание в Windows: Параметры звука → Другие параметры звука → Запись → PD200X → Свойства → Прослушать → «Прослушивать с данного устройства» и выберите свои наушники. Задержка будет небольшой, но заметной.", |ui| {
+            ui.label(RichText::new("Только для наушников в разъёме 3.5 мм на микрофоне. Наушники в компьютере — см. (?)").size(12.5).color(DIM));
             if slider_row(ui, "Громкость", &mut s.headphone, 0..=100, "").changed() {
                 let v = s.headphone;
                 dev.send(move |d| d.set_headphone_volume(v));
@@ -429,6 +518,8 @@ impl App {
                 });
             }
         });
+
+        self.soft_monitor_card(ui);
 
         let rec = &mut self.rec;
         let msg = &mut self.msg;

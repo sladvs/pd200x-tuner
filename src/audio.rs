@@ -155,3 +155,113 @@ where
     .map_err(|e| e.to_string())
 }
 
+
+/// Names of Windows playback devices, for choosing where to hear yourself.
+pub fn output_names() -> Vec<String> {
+    cpal::default_host()
+        .output_devices()
+        .map(|ds| ds.filter_map(|d| d.description().ok().map(|n| n.to_string())).collect())
+        .unwrap_or_default()
+}
+
+/// Software monitoring: PD200X input played live on any output (USB headset etc.).
+pub struct Monitor {
+    _input: Stream,
+    _output: Stream,
+}
+
+/// Queue between the two streams; anything beyond this is dropped to keep latency low.
+const MONITOR_MAX_MS: u32 = 60;
+
+impl Monitor {
+    /// `output`: device name from [`output_names`], `None` = Windows default. `volume` is f32 bits.
+    pub fn start(output: Option<&str>, volume: Arc<std::sync::atomic::AtomicU32>) -> Result<Monitor, String> {
+        let host = cpal::default_host();
+        let out_dev = match output {
+            Some(name) => host
+                .output_devices()
+                .map_err(|e| e.to_string())?
+                .find(|d| d.description().map(|n| n.to_string() == name).unwrap_or(false))
+                .ok_or(format!("устройство «{name}» не найдено"))?,
+            None => host.default_output_device().ok_or("нет устройства вывода")?,
+        };
+        let in_dev = mic_device()?;
+        let in_cfg = in_dev.default_input_config().map_err(|e| e.to_string())?;
+        let out_cfg = out_dev.default_output_config().map_err(|e| e.to_string())?;
+        let in_rate = in_cfg.sample_rate();
+        let queue = Arc::new(Mutex::new(std::collections::VecDeque::<f32>::new()));
+        let max = (in_rate * MONITOR_MAX_MS / 1000) as usize;
+
+        let (fmt, cfg): (SampleFormat, StreamConfig) = (in_cfg.sample_format(), in_cfg.into());
+        let q = queue.clone();
+        let input = match fmt {
+            SampleFormat::F32 => mon_in::<f32>(&in_dev, &cfg, q, max),
+            SampleFormat::I16 => mon_in::<i16>(&in_dev, &cfg, q, max),
+            SampleFormat::I32 => mon_in::<i32>(&in_dev, &cfg, q, max),
+            other => return Err(format!("формат {other} не поддерживается")),
+        }?;
+        let (fmt, cfg): (SampleFormat, StreamConfig) = (out_cfg.sample_format(), out_cfg.into());
+        let step = in_rate as f64 / cfg.sample_rate as f64;
+        let src = (queue, volume, step);
+        let output = match fmt {
+            SampleFormat::F32 => mon_out::<f32>(&out_dev, &cfg, src),
+            SampleFormat::I16 => mon_out::<i16>(&out_dev, &cfg, src),
+            SampleFormat::I32 => mon_out::<i32>(&out_dev, &cfg, src),
+            other => return Err(format!("формат {other} не поддерживается")),
+        }?;
+        input.play().map_err(|e| e.to_string())?;
+        output.play().map_err(|e| e.to_string())?;
+        Ok(Monitor { _input: input, _output: output })
+    }
+}
+
+type Queue = Arc<Mutex<std::collections::VecDeque<f32>>>;
+
+fn mon_in<T>(dev: &cpal::Device, cfg: &StreamConfig, q: Queue, max: usize) -> Result<Stream, String>
+where
+    T: SizedSample,
+    f32: FromSample<T>,
+{
+    let ch = cfg.channels as usize;
+    dev.build_input_stream(
+        cfg.clone(),
+        move |data: &[T], _: &_| {
+            let mut q = q.lock().unwrap();
+            q.extend(data.chunks(ch).map(|f| f32::from_sample(f[0])));
+            let excess = q.len().saturating_sub(max);
+            q.drain(..excess);
+        },
+        |e| eprintln!("monitor input: {e}"),
+        None,
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn mon_out<T>(dev: &cpal::Device, cfg: &StreamConfig, (q, vol, step): (Queue, Arc<std::sync::atomic::AtomicU32>, f64)) -> Result<Stream, String>
+where
+    T: SizedSample + FromSample<f32>,
+{
+    let ch = cfg.channels as usize;
+    let (mut acc, mut last) = (0.0f64, 0.0f32);
+    dev.build_output_stream(
+        cfg.clone(),
+        move |data: &mut [T], _: &_| {
+            let v = f32::from_bits(vol.load(Ordering::Relaxed));
+            let mut q = q.lock().unwrap();
+            for frame in data.chunks_mut(ch) {
+                // shortcut: nearest-sample rate conversion; fine for hearing yourself.
+                acc += step;
+                while acc >= 1.0 {
+                    if let Some(s) = q.pop_front() {
+                        last = s;
+                    }
+                    acc -= 1.0;
+                }
+                frame.fill(T::from_sample((last * v).clamp(-1.0, 1.0)));
+            }
+        },
+        |e| eprintln!("monitor output: {e}"),
+        None,
+    )
+    .map_err(|e| e.to_string())
+}
