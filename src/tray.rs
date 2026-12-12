@@ -41,10 +41,11 @@ pub fn hide_window() {
 }
 
 pub struct Tray {
-    _icon: TrayIcon,
+    icon: TrayIcon,
     mute: CheckMenuItem,
     /// Set by «Выход»: the app closes instead of hiding.
     pub quit: Arc<AtomicBool>,
+    shown_muted: std::cell::Cell<bool>,
 }
 
 impl Tray {
@@ -58,7 +59,7 @@ impl Tray {
         menu.append_items(&[&open, &mute, &PredefinedMenuItem::separator(), &exit]).map_err(|e| e.to_string())?;
         let icon = TrayIconBuilder::new()
             .with_tooltip("PD200X Tuner")
-            .with_icon(icon())
+            .with_icon(icon(false))
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
             .build()
@@ -90,18 +91,24 @@ impl Tray {
                 ctx.request_repaint();
             }
         }));
-        Ok(Tray { _icon: icon, mute, quit })
+        Ok(Tray { icon, mute, quit, shown_muted: Default::default() })
     }
 
+    /// Check mark in the menu, red icon and tooltip while the mic is muted.
     pub fn set_mute(&self, on: bool) {
         if self.mute.is_checked() != on {
             self.mute.set_checked(on);
         }
+        if self.shown_muted.replace(on) != on {
+            let _ = self.icon.set_icon(Some(icon(on)));
+            let _ = self.icon.set_tooltip(Some(if on { "PD200X Tuner: микрофон выключен" } else { "PD200X Tuner" }));
+        }
     }
 }
 
-/// Orange disc with a dark microphone capsule, drawn in code (no image files).
-fn icon() -> Icon {
+/// Orange disc with a dark microphone capsule, red while muted; drawn in code (no image files).
+fn icon(muted: bool) -> Icon {
+    let (r, g, b) = if muted { (240.0, 92.0, 112.0) } else { (255.0, 168.0, 38.0) };
     const N: usize = 32;
     let mut px = vec![0u8; N * N * 4];
     for y in 0..N {
@@ -115,7 +122,7 @@ fn icon() -> Icon {
             let dark = capsule.max(stand as u8 as f32);
             let mix = |o: f32, d: f32| (o * (1.0 - dark) + d * dark) as u8;
             let i = (y * N + x) * 4;
-            px[i..i + 4].copy_from_slice(&[mix(255.0, 42.0), mix(168.0, 26.0), mix(38.0, 0.0), (a * 255.0) as u8]);
+            px[i..i + 4].copy_from_slice(&[mix(r, 42.0), mix(g, 26.0), mix(b, 0.0), (a * 255.0) as u8]);
         }
     }
     Icon::from_rgba(px, N as u32, N as u32).expect("32×32 RGBA")

@@ -4,6 +4,7 @@ mod audio;
 mod device;
 mod drivers;
 mod tray;
+mod hotkeys;
 mod eq;
 mod updates;
 
@@ -105,6 +106,8 @@ struct Config {
     /// The window's ✕ quits instead of hiding to the tray.
     #[serde(default)]
     quit_on_close: bool,
+    #[serde(default)]
+    hotkeys_off: bool,
 }
 
 /// Everything one click on a scene card sets: sound, gain, dynamics, lights, hearing yourself.
@@ -274,6 +277,7 @@ struct App {
     reinstall: drivers::Job<()>,
     confirm_reinstall: bool,
     tray: Option<tray::Tray>,
+    hotkeys: Option<hotkeys::Hotkeys>,
     autostart: bool,
     /// Started by Windows at login: hide to the tray once the window is up.
     start_hidden: bool,
@@ -345,6 +349,7 @@ impl App {
             confirm_reinstall: false,
             renaming: None,
             tray: None,
+            hotkeys: None,
             autostart: tray::autostart_enabled(),
             start_hidden: std::env::args().any(|a| a == tray::HIDDEN_FLAG),
             frames: 0,
@@ -354,6 +359,13 @@ impl App {
     }
 
     fn with_tray(mut self, ctx: egui::Context) -> App {
+        match hotkeys::Hotkeys::new(ctx.clone()) {
+            Ok(mut h) => {
+                h.set_enabled(!self.cfg.hotkeys_off);
+                self.hotkeys = Some(h);
+            }
+            Err(e) => self.msg = Some(format!("Горячие клавиши не работают: {e}")),
+        }
         match tray::Tray::new(ctx, self.dev.mute.clone(), self.dev.commands()) {
             Ok(t) => self.tray = Some(t),
             Err(e) => self.msg = Some(format!("Значок в трее не создан: {e}")),
@@ -463,6 +475,14 @@ impl App {
     }
 
     fn tick(&mut self) {
+        let actions: Vec<hotkeys::Action> = self.hotkeys.as_ref().map(|h| h.rx.try_iter().collect()).unwrap_or_default();
+        for a in actions {
+            match a {
+                hotkeys::Action::Mute => self.toggle_mute(),
+                hotkeys::Action::Scene(i) if self.s.is_some() => self.apply_scene(i),
+                hotkeys::Action::Scene(_) => {}
+            }
+        }
         self.drv.poll();
         let was = self.reinstall.running();
         self.reinstall.poll();
@@ -743,11 +763,16 @@ impl App {
 
         let Some(s) = self.s.as_mut() else { return };
         let (txt, fill) = if s.mute { ("Микрофон выключен", RED) } else { ("Mute", RAISED) };
-        if ui.add_sized([ui.available_width(), 34.0], egui::Button::new(RichText::new(txt).color(TEXT)).fill(fill)).clicked() {
-            s.mute = !s.mute;
-            let m = s.mute;
-            self.dev.send(move |d| d.set_mute(m));
+        if ui.add_sized([ui.available_width(), 34.0], egui::Button::new(RichText::new(txt).color(TEXT)).fill(fill)).on_hover_text("Ctrl+Alt+M").clicked() {
+            self.toggle_mute();
         }
+    }
+
+    fn toggle_mute(&mut self) {
+        let Some(s) = self.s.as_mut() else { return };
+        s.mute = !s.mute;
+        let m = s.mute;
+        self.dev.send(move |d| d.set_mute(m));
     }
 
     /// One line of scenes: click to switch, right-click to save, rename or delete.
@@ -1244,6 +1269,8 @@ impl App {
                 });
             });
         });
+        self.hotkeys_card(ui);
+        self.backup_card(ui);
         let fw = match &self.s {
             None => "микрофон не подключён".to_string(),
             Some(s) => s.fw.map_or("не удалось прочитать".to_string(), device::fw_text),
@@ -1283,6 +1310,73 @@ impl App {
                 }
             }
         });
+    }
+
+    fn hotkeys_card(&mut self, ui: &mut egui::Ui) {
+        let Some(h) = self.hotkeys.as_mut() else { return };
+        let mut on = !self.cfg.hotkeys_off;
+        let mut changed = false;
+        card(ui, "Горячие клавиши", "Работают везде, даже когда программа свёрнута в трей. Сцены нумеруются слева направо, как в строке «Сцена».", |ui| {
+            ui.horizontal(|ui| {
+                row_label(ui, "Включены");
+                changed = toggle(ui, &mut on).changed();
+            });
+            ui.horizontal(|ui| {
+                row_label(ui, "Ctrl+Alt+M");
+                ui.label("Mute: выключить или включить микрофон");
+            });
+            ui.horizontal(|ui| {
+                row_label(ui, "Ctrl+Alt+1 … 9");
+                ui.label("Включить сцену 1–9");
+            });
+            if on && !h.taken.is_empty() {
+                ui.colored_label(RED, format!("Заняты другой программой: {}", h.taken.join(", ")));
+            }
+        });
+        if changed {
+            h.set_enabled(on);
+            self.cfg.hotkeys_off = !on;
+            self.save_cfg();
+        }
+    }
+
+    /// All scenes and presets to one file and back, e.g. to move to another PC.
+    fn backup_card(&mut self, ui: &mut egui::Ui) {
+        let mut export = false;
+        let mut import = false;
+        card(ui, "Резервная копия", "В файл попадают все сцены и ваши пресеты EQ. При загрузке они заменяют текущие.", |ui| {
+            ui.horizontal(|ui| {
+                export = ui.button("Сохранить в файл").clicked();
+                import = ui.button("Загрузить из файла").clicked();
+            });
+        });
+        if export {
+            if let Some(path) = rfd::FileDialog::new().add_filter("Настройки PD200X Tuner", &["json"]).set_file_name("PD200X Tuner.json").save_file() {
+                if let Err(e) = std::fs::write(path, serde_json::to_string_pretty(&self.cfg).unwrap()) {
+                    self.msg = Some(format!("Не удалось сохранить: {e}"));
+                }
+            }
+        }
+        if import {
+            let Some(path) = rfd::FileDialog::new().add_filter("Настройки PD200X Tuner", &["json"]).pick_file() else { return };
+            match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| serde_json::from_str::<Config>(&t).map_err(|e| e.to_string())) {
+                Err(e) => self.msg = Some(format!("Это не файл настроек PD200X Tuner: {e}")),
+                Ok(c) => {
+                    let sure = rfd::MessageDialog::new()
+                        .set_title("Загрузить настройки")
+                        .set_description(format!("Заменить текущие сцены ({}) и пресеты ({}) на сцены ({}) и пресеты ({}) из файла?", self.cfg.scenes.len(), self.cfg.presets.len(), c.scenes.len(), c.presets.len()))
+                        .set_buttons(rfd::MessageButtons::YesNo)
+                        .show();
+                    if sure == rfd::MessageDialogResult::Yes {
+                        // Only scenes and presets: audio devices and startup options belong to this PC.
+                        self.cfg.scenes = c.scenes;
+                        self.cfg.presets = c.presets;
+                        self.cfg.active_scene = None;
+                        self.save_cfg();
+                    }
+                }
+            }
+        }
     }
 
     fn drivers_card(&mut self, ui: &mut egui::Ui) {
