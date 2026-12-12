@@ -3,6 +3,7 @@
 mod audio;
 mod device;
 mod drivers;
+mod tray;
 mod eq;
 mod updates;
 
@@ -101,6 +102,9 @@ struct Config {
     scenes: Vec<Scene>,
     #[serde(default)]
     active_scene: Option<usize>,
+    /// The window's ✕ quits instead of hiding to the tray.
+    #[serde(default)]
+    quit_on_close: bool,
 }
 
 /// Everything one click on a scene card sets: sound, gain, dynamics, lights, hearing yourself.
@@ -269,6 +273,11 @@ struct App {
     drv: drivers::Job<drivers::Report>,
     reinstall: drivers::Job<()>,
     confirm_reinstall: bool,
+    tray: Option<tray::Tray>,
+    autostart: bool,
+    /// Started by Windows at login: hide to the tray once the window is up.
+    start_hidden: bool,
+    frames: u32,
 }
 
 impl App {
@@ -335,8 +344,24 @@ impl App {
             reinstall: drivers::Job::Idle,
             confirm_reinstall: false,
             renaming: None,
+            tray: None,
+            autostart: tray::autostart_enabled(),
+            start_hidden: std::env::args().any(|a| a == tray::HIDDEN_FLAG),
+            frames: 0,
         }
         .with_monitor()
+        .with_tray(cc.egui_ctx.clone())
+    }
+
+    fn with_tray(mut self, ctx: egui::Context) -> App {
+        match tray::Tray::new(ctx, self.dev.mute.clone(), self.dev.commands()) {
+            Ok(t) => self.tray = Some(t),
+            Err(e) => self.msg = Some(format!("Значок в трее не создан: {e}")),
+        }
+        if self.autostart {
+            let _ = tray::set_autostart(true); // keep the path current if the exe was moved
+        }
+        self
     }
 
     fn with_monitor(mut self) -> App {
@@ -409,6 +434,31 @@ impl App {
             if let Err(e) = self.cfg.save() {
                 self.msg = Some(e);
             }
+        }
+    }
+
+    fn window_and_tray(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use std::sync::atomic::Ordering::Relaxed;
+        if tray::HWND.load(Relaxed) == 0 {
+            if let Ok(RawWindowHandle::Win32(w)) = frame.window_handle().map(|h| h.as_raw()) {
+                tray::HWND.store(w.hwnd.get(), Relaxed);
+            }
+        }
+        let Some(t) = &self.tray else { return };
+        self.frames += 1;
+        // eframe shows the window after the first frames, so hiding earlier would be undone.
+        if self.start_hidden && self.frames == 3 {
+            tray::hide_window();
+        }
+        if t.quit.load(Relaxed) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if ctx.input(|i| i.viewport().close_requested()) && !self.cfg.quit_on_close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            tray::hide_window();
+        }
+        if let Some(s) = &self.s {
+            t.set_mute(s.mute);
         }
     }
 
@@ -574,8 +624,9 @@ fn x_of_freq(rect: Rect, f: f32) -> f32 {
 // ---------- the app ----------
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.tick();
+        self.window_and_tray(ui.ctx(), frame);
         if self.rec.recording() || self.rec.playing() || self.wizard.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(80));
         }
@@ -589,7 +640,7 @@ impl eframe::App for App {
         egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin { left: 28, right: 28, top: 14, bottom: 0 })).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 26.0;
-                for (t, name) in [(Tab::Tuning, "Звук"), (Tab::Basics, "Микрофон"), (Tab::Lights, "Подсветка"), (Tab::Wizard, "Мастер уровня"), (Tab::Updates, "Обновления и драйверы")] {
+                for (t, name) in [(Tab::Tuning, "Звук"), (Tab::Basics, "Микрофон"), (Tab::Lights, "Подсветка"), (Tab::Wizard, "Мастер уровня"), (Tab::Updates, "Система")] {
                     let sel = self.tab == t;
                     let r = ui.add(egui::Label::new(RichText::new(name).size(15.5).color(if sel { TEXT } else { DIM })).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
                     if sel {
@@ -1170,6 +1221,29 @@ impl App {
 
     fn updates_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        let has_tray = self.tray.is_some();
+        let mut autostart = self.autostart;
+        let mut keep = !self.cfg.quit_on_close;
+        card(ui, "Запуск", "Программа может жить у часов: значок в трее открывает окно, там же Mute и выход. При автозапуске окно не появляется, программа сразу уходит в трей.", |ui| {
+            ui.horizontal(|ui| {
+                row_label(ui, "Запуск с Windows");
+                if toggle(ui, &mut autostart).changed() {
+                    match tray::set_autostart(autostart) {
+                        Ok(()) => self.autostart = autostart,
+                        Err(e) => self.msg = Some(e),
+                    }
+                }
+            });
+            ui.add_enabled_ui(has_tray, |ui| {
+                ui.horizontal(|ui| {
+                    row_label(ui, "✕ сворачивает в трей");
+                    if toggle(ui, &mut keep).changed() {
+                        self.cfg.quit_on_close = !keep;
+                        self.save_cfg();
+                    }
+                });
+            });
+        });
         let fw = match &self.s {
             None => "микрофон не подключён".to_string(),
             Some(s) => s.fw.map_or("не удалось прочитать".to_string(), device::fw_text),

@@ -126,6 +126,10 @@ impl Handle {
     pub fn send(&self, cmd: impl FnOnce(&PD200X) -> pd200x::Result<()> + Send + 'static) {
         let _ = self.tx.send(Box::new(cmd));
     }
+    /// A second way into the command queue, for the tray menu.
+    pub fn commands(&self) -> Sender<Cmd> {
+        self.tx.clone()
+    }
     pub fn level_db(&self) -> f32 {
         self.level.load(Ordering::Relaxed) as f32 / 10.0
     }
