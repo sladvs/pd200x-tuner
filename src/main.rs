@@ -13,9 +13,20 @@ use serde::{Deserialize, Serialize};
 use device::{Event, Snapshot};
 use eq::{BANDS, Band, Preset};
 
-const ACCENT: Color32 = Color32::from_rgb(255, 168, 38);
-const BG: Color32 = Color32::from_rgb(20, 20, 24);
-const CARD: Color32 = Color32::from_rgb(32, 32, 38);
+const ACCENT: Color32 = Color32::from_rgb(155, 140, 255);
+const ACCENT_SOFT: Color32 = Color32::from_rgb(201, 192, 255);
+const BG: Color32 = Color32::from_rgb(17, 16, 24);
+const CARD: Color32 = Color32::from_rgb(30, 28, 42);
+const RING_BG: Color32 = Color32::from_rgb(43, 37, 64);
+/// Preset tiles are grouped: (first index, title). Indexes follow eq::builtins().
+const PRESET_GROUPS: [(usize, &str); 6] = [
+    (0, "Пресеты Maono"),
+    (8, "Речь и стрим"),
+    (12, "Под ваш голос"),
+    (18, "Творчество"),
+    (22, "Исправить проблему"),
+    (28, "Особые условия"),
+];
 const RED: Color32 = Color32::from_rgb(222, 62, 62);
 const GREEN: Color32 = Color32::from_rgb(70, 200, 110);
 const YELLOW: Color32 = Color32::from_rgb(235, 200, 60);
@@ -148,9 +159,12 @@ impl App {
             v.selection.bg_fill = ACCENT;
             v.selection.stroke = Stroke::new(1.0, Color32::BLACK);
             v.slider_trailing_fill = true;
-            v.widgets.inactive.bg_fill = Color32::from_rgb(48, 48, 56);
-            v.widgets.inactive.weak_bg_fill = Color32::from_rgb(48, 48, 56);
-            v.widgets.hovered.weak_bg_fill = Color32::from_rgb(62, 62, 72);
+            v.widgets.inactive.bg_fill = Color32::from_rgb(46, 42, 64);
+            v.widgets.inactive.weak_bg_fill = Color32::from_rgb(46, 42, 64);
+            v.widgets.hovered.weak_bg_fill = Color32::from_rgb(62, 56, 88);
+            v.widgets.inactive.corner_radius = 8.into();
+            v.widgets.hovered.corner_radius = 8.into();
+            v.widgets.active.corner_radius = 8.into();
             s.spacing.item_spacing = Vec2::new(10.0, 8.0);
             s.spacing.button_padding = Vec2::new(12.0, 6.0);
             s.text_styles.insert(egui::TextStyle::Body, FontId::proportional(14.5));
@@ -353,6 +367,18 @@ fn paint_curve(p: &egui::Painter, rect: Rect, bands: &[Band; 7], color: Color32,
     p.add(egui::Shape::line(pts, Stroke::new(2.0, color)));
 }
 
+/// Gauge arc: t runs 0..1 over 270°, starting bottom-left and going clockwise.
+fn arc(p: &egui::Painter, c: Pos2, r: f32, t0: f32, t1: f32, stroke: Stroke) {
+    let n = ((t1 - t0) * 90.0).ceil().max(2.0) as usize;
+    let pts = (0..=n)
+        .map(|i| {
+            let a = (135.0 + 270.0 * (t0 + (t1 - t0) * i as f32 / n as f32)).to_radians();
+            c + r * Vec2::new(a.cos(), a.sin())
+        })
+        .collect();
+    p.add(egui::Shape::line(pts, stroke));
+}
+
 fn x_of_freq(rect: Rect, f: f32) -> f32 {
     rect.left() + rect.width() * (f / 20.0).max(1.0).log10() / 3.0
 }
@@ -373,16 +399,12 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 for (t, name) in [(Tab::Basics, "Основное"), (Tab::Tuning, "Звук"), (Tab::Lights, "Подсветка"), (Tab::Wizard, "Мастер уровня")] {
                     let sel = self.tab == t;
-                    let txt = RichText::new(name).size(17.0).color(if sel { Color32::WHITE } else { DIM });
-                    let r = ui.add(egui::Button::new(txt).frame(false));
-                    if sel {
-                        let b = r.rect;
-                        ui.painter().line_segment([b.left_bottom() + Vec2::new(4.0, 3.0), b.right_bottom() + Vec2::new(-4.0, 3.0)], Stroke::new(2.5, ACCENT));
-                    }
+                    let txt = RichText::new(name).size(15.5).color(if sel { ACCENT_SOFT } else { DIM });
+                    let fill = if sel { RING_BG } else { Color32::TRANSPARENT };
+                    let r = ui.add(egui::Button::new(txt).fill(fill).stroke(Stroke::NONE).corner_radius(18).min_size(Vec2::new(0.0, 34.0)));
                     if r.clicked() {
                         self.tab = t;
                     }
-                    ui.add_space(10.0);
                 }
             });
             ui.add_space(12.0);
@@ -429,49 +451,103 @@ impl App {
         ui.add_space(14.0);
 
         let lvl = self.dev.level_db();
-        let meter_h = (ui.available_height() - 130.0).max(160.0);
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), meter_h), Sense::hover());
-        let p = ui.painter();
-        p.rect_filled(rect, 10.0, Color32::from_rgb(12, 12, 15));
-        let bar = Rect::from_min_max(rect.min + Vec2::new(22.0, 12.0), Pos2::new(rect.left() + 58.0, rect.bottom() - 12.0));
-        let to_y = |db: f32| bar.bottom() - ((db + 60.0) / 60.0).clamp(0.0, 1.0) * bar.height();
-        // Target zone for speech peaks.
-        p.rect_filled(Rect::from_x_y_ranges(bar.left() - 6.0..=bar.right() + 6.0, to_y(-6.0)..=to_y(-18.0)), 3.0, ACCENT.gamma_multiply(0.12));
-        let segs = 30;
-        for i in 0..segs {
-            let db = -60.0 + 2.0 * i as f32;
-            let c = if db >= -6.0 { RED } else if db >= -18.0 { YELLOW } else { GREEN };
-            let lit = lvl > db;
-            let hold = self.peak > db && self.peak <= db + 2.0;
-            let y = to_y(db);
-            let seg = Rect::from_x_y_ranges(bar.x_range(), (y - bar.height() / segs as f32 + 1.5)..=y);
-            p.rect_filled(seg, 2.0, if lit || hold { c } else { c.gamma_multiply(0.12) });
-        }
-        for db in [0.0, -6.0, -12.0, -18.0, -24.0, -36.0, -48.0, -60.0] {
-            p.text(Pos2::new(bar.right() + 12.0, to_y(db)), Align2::LEFT_CENTER, format!("{db:.0}"), FontId::proportional(11.0), DIM);
-        }
-        p.text(Pos2::new(rect.right() - 10.0, rect.top() + 14.0), Align2::RIGHT_CENTER, if lvl <= -99.0 { "—".to_string() } else { format!("{lvl:.0} dB") }, FontId::proportional(14.0), Color32::WHITE);
-        p.text(Pos2::new(rect.right() - 10.0, to_y(-12.0)), Align2::RIGHT_CENTER, "цель", FontId::proportional(11.0), ACCENT);
-
-        ui.add_space(8.0);
         let clipping = self.clip_at.is_some_and(|t| t.elapsed() < Duration::from_secs(3));
-        if clipping {
-            ui.colored_label(RED, "Перегруз! Уменьшите gain");
-        } else {
-            ui.label(RichText::new("Пики голоса держите в оранжевой зоне").size(12.0).color(DIM));
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 200.0), Sense::hover());
+        let p = ui.painter();
+        let c = rect.center();
+        let t_of = |db: f32| ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+        let r = 78.0;
+        arc(p, c, r, 0.0, 1.0, Stroke::new(12.0, RING_BG));
+        // Target zone for speech peaks, as a thin outer band.
+        arc(p, c, r + 11.0, t_of(-18.0), t_of(-6.0), Stroke::new(3.0, ACCENT.gamma_multiply(0.6)));
+        let level_color = if lvl >= -6.0 { RED } else if lvl >= -18.0 { ACCENT } else { ACCENT.gamma_multiply(0.7) };
+        if lvl > -60.0 {
+            arc(p, c, r, 0.0, t_of(lvl), Stroke::new(12.0, level_color));
         }
-        ui.add_space(6.0);
+        if self.peak > -60.0 {
+            let tp = t_of(self.peak);
+            arc(p, c, r, (tp - 0.008).max(0.0), tp, Stroke::new(12.0, Color32::WHITE));
+        }
+        let (word, word_c) = if lvl <= -99.0 {
+            ("нет сигнала", DIM)
+        } else if clipping {
+            ("перегруз!", RED)
+        } else if self.peak >= -18.0 {
+            ("отлично", ACCENT_SOFT)
+        } else {
+            ("тихо", DIM)
+        };
+        p.text(c + Vec2::new(0.0, -14.0), Align2::CENTER_CENTER, if lvl <= -99.0 { "—".to_string() } else { format!("{lvl:.0}") }, FontId::proportional(34.0), Color32::WHITE);
+        p.text(c + Vec2::new(0.0, 14.0), Align2::CENTER_CENTER, "dB", FontId::proportional(12.0), DIM);
+        p.text(c + Vec2::new(0.0, 58.0), Align2::CENTER_CENTER, word, FontId::proportional(13.0), word_c);
+
+        ui.add_space(4.0);
+        ui.vertical_centered(|ui| {
+            if clipping {
+                ui.colored_label(RED, "Уменьшите gain");
+            } else {
+                ui.label(RichText::new("Пики голоса — в фиолетовой\nполосе снаружи кольца").size(12.0).color(DIM));
+            }
+        });
+        ui.add_space(10.0);
 
         let Some(s) = self.s.as_mut() else { return };
-        let (txt, fill) = if s.mute { ("Микрофон выключен", RED) } else { ("Микрофон включён", Color32::from_rgb(48, 48, 56)) };
-        if ui.add_sized([ui.available_width(), 40.0], egui::Button::new(RichText::new(txt).color(Color32::WHITE)).fill(fill).corner_radius(10)).clicked() {
+        let (txt, fill, txt_c) = if s.mute { ("Микрофон выключен", RED, Color32::WHITE) } else { ("Микрофон включён", RING_BG, ACCENT_SOFT) };
+        if ui.add_sized([ui.available_width(), 40.0], egui::Button::new(RichText::new(txt).color(txt_c)).fill(fill).corner_radius(20)).clicked() {
             s.mute = !s.mute;
             let m = s.mute;
             self.dev.send(move |d| d.set_mute(m));
         }
     }
 
+    fn current_preset(&self, s: &Snapshot) -> Option<&Preset> {
+        self.builtins.iter().chain(self.cfg.presets.iter()).find(|p| eq::same(&p.bands, &s.eq))
+    }
+
+    /// Glanceable tiles with the current state; a click opens the matching tab.
+    fn overview(&mut self, ui: &mut egui::Ui) {
+        let Some(s) = self.s.as_ref() else { return };
+        let preset = self.current_preset(s).map_or("Свой".to_string(), |p| p.name.clone());
+        let on_off = |on: bool| if on { "Вкл" } else { "Выкл" }.to_string();
+        let color = if !s.rgb_on { "Выкл".into() } else { RGB_NAMES.get(s.rgb_color as usize).map_or("Радуга", |c| c.0).to_string() };
+        let tiles: [(&str, String, Option<Tab>); 6] = [
+            ("Gain", s.gain.to_string(), Some(Tab::Wizard)),
+            ("Пресет", preset, Some(Tab::Tuning)),
+            ("Шумодав", if s.nc { s.nc_strength.to_string() } else { "Выкл".into() }, None),
+            ("Компрессор", if s.comp_on { format!("{:.0} dB", s.comp_db) } else { "Выкл".into() }, Some(Tab::Tuning)),
+            ("Слышать себя", on_off(self.cfg.soft_monitor || s.monitor), None),
+            ("Подсветка", color, Some(Tab::Lights)),
+        ];
+        let mut go = None;
+        for row in tiles.chunks(3) {
+            ui.columns(3, |cols| {
+                for (col, (label, value, tab)) in cols.iter_mut().zip(row) {
+                    let r = egui::Frame::new().fill(CARD).corner_radius(14).inner_margin(egui::Margin::symmetric(14, 10)).show(col, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new(*label).size(12.5).color(DIM));
+                        ui.label(RichText::new(value).size(20.0).color(ACCENT_SOFT));
+                    });
+                    if let Some(t) = tab {
+                        let resp = col.interact(r.response.rect, col.scope_id().with(label), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if resp.hovered() {
+                            col.painter().rect_stroke(r.response.rect, 14.0, Stroke::new(1.0, ACCENT.gamma_multiply(0.6)), egui::StrokeKind::Inside);
+                        }
+                        if resp.clicked() {
+                            go = Some(*t);
+                        }
+                    }
+                }
+            });
+            ui.add_space(4.0);
+        }
+        if let Some(t) = go {
+            self.tab = t;
+        }
+        ui.add_space(8.0);
+    }
+
     fn basics(&mut self, ui: &mut egui::Ui) {
+        self.overview(ui);
         let Some(s) = self.s.as_mut() else { return };
         let dev = &self.dev;
 
@@ -563,11 +639,30 @@ impl App {
 
         let mut apply: Option<[Band; 7]> = None;
         let mut delete: Option<usize> = None;
-        card(ui, "Эквалайзер", "Готовые пресеты Maono и ваши собственные. Клик — применить. Правый клик по своему пресету — удалить.", |ui| {
+        let current = self.builtins.iter().chain(self.cfg.presets.iter()).find(|p| eq::same(&p.bands, &s.eq));
+        let (cur_name, cur_about) = match current {
+            Some(p) => (p.name.clone(), eq::about(&p.name).unwrap_or("Ваш сохранённый пресет.")),
+            None => ("Свои настройки".to_string(), "Эквалайзер настроен вручную. Сохраните, если нравится, чтобы не потерять."),
+        };
+        card(ui, "Эквалайзер", "Наведите на пресет, чтобы прочитать, для чего он. Клик — применить, звук меняется сразу. Правый клик по своему пресету — удалить.", |ui| {
+            egui::Frame::new().fill(RING_BG).corner_radius(12).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(format!("Сейчас: {cur_name}")).size(16.0).color(ACCENT_SOFT));
+                ui.label(RichText::new(cur_about).color(Color32::from_gray(200)));
+            });
+            ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 let all = self.builtins.iter().chain(self.cfg.presets.iter()).enumerate();
                 for (i, p) in all {
+                    let group = PRESET_GROUPS.iter().find(|g| g.0 == i).map(|g| g.1).or((i == self.builtins.len()).then_some("Мои пресеты"));
+                    if let Some(title) = group {
+                        ui.end_row();
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(title).size(14.0).strong().color(ACCENT_SOFT));
+                        ui.end_row();
+                    }
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(128.0, 98.0), Sense::click());
+                    let resp = resp.on_hover_text(eq::about(&p.name).unwrap_or("Ваш пресет. Правый клик — удалить."));
                     let thumb = Rect::from_min_size(rect.min, Vec2::new(128.0, 72.0));
                     let active = eq::same(&p.bands, &s.eq);
                     let painter = ui.painter();
