@@ -30,5 +30,8 @@ fn fetch() -> Result<String, ureq::Error> {
         .into();
     let body = agent.get(API_URL).header("Accept", "application/vnd.github+json").call()?.body_mut().read_to_string()?;
     let v: serde_json::Value = serde_json::from_str(&body).map_err(|e| ureq::Error::Io(e.into()))?;
-    Ok(v["tag_name"].as_str().unwrap_or_default().to_string())
+    match v["tag_name"].as_str() {
+        Some(t) if !t.is_empty() => Ok(t.to_string()),
+        _ => Err(ureq::Error::Io(std::io::Error::other("в ответе GitHub нет tag_name"))),
+    }
 }
